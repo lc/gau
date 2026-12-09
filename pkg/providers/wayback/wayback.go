@@ -61,12 +61,15 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 			// check if there's results, wayback's pagination response
 			// is not always correct when using a filter
 			if len(result) == 0 {
-				break
+				return nil // no more results: break would only exit the select
 			}
 
 			// output results
 			// Slicing as [1:] to skip first result by default
 			for _, entry := range result[1:] {
+				if len(entry) == 0 {
+					continue // malformed row, nothing to emit
+				}
 				results <- entry[0]
 			}
 		}
