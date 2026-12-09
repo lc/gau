@@ -64,11 +64,17 @@ func doReq(c *fasthttp.Client, req *fasthttp.Request, timeout uint) ([]byte, err
 		}
 		return nil, ErrNon200Response
 	}
-	if resp.Body() == nil {
+	body := resp.Body()
+	if body == nil {
 		return nil, ErrNilResponse
 	}
 
-	return resp.Body(), nil
+	// the response is released back to the pool on return, so the body
+	// must be copied: resp.Body() aliases buffers the next acquired
+	// response overwrites
+	out := make([]byte, len(body))
+	copy(out, body)
+	return out, nil
 }
 
 func getUserAgent() string {
