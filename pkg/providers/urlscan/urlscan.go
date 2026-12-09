@@ -66,7 +66,7 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 
 			total := len(result.Results)
 			for i, res := range result.Results {
-				if res.Page.Domain == domain || (c.config.IncludeSubdomains && strings.HasSuffix(res.Page.Domain, domain)) {
+				if res.Page.Domain == domain || (c.config.IncludeSubdomains && strings.HasSuffix(res.Page.Domain, "."+domain)) {
 					results <- res.Page.URL
 				}
 
