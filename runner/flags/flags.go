@@ -282,6 +282,8 @@ func (o *Options) getFlagValues(c *Config) {
 		seenFilterFlag = true
 		if _, err := time.Parse("200601", from); err == nil {
 			filters.From = from
+		} else {
+			log.Warnf("ignoring invalid --from date %q (want format YYYYMM)", from)
 		}
 	}
 
@@ -289,6 +291,8 @@ func (o *Options) getFlagValues(c *Config) {
 		seenFilterFlag = true
 		if _, err := time.Parse("200601", to); err == nil {
 			filters.To = to
+		} else {
+			log.Warnf("ignoring invalid --to date %q (want format YYYYMM)", to)
 		}
 	}
 
