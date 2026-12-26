@@ -197,6 +197,7 @@ func (o *Options) getFlagValues(c *Config) {
 	verbose := o.viper.GetBool("verbose")
 	json := o.viper.GetBool("json")
 	retries := o.viper.GetUint("retries")
+	timeout := o.viper.GetUint("timeout")
 	proxy := o.viper.GetString("proxy")
 	outfile := o.viper.GetString("o")
 	fetchers := o.viper.GetStringSlice("providers")
@@ -234,6 +235,10 @@ func (o *Options) getFlagValues(c *Config) {
 
 	if retries > 0 {
 		c.MaxRetries = retries
+	}
+
+	if timeout > 0 {
+		c.Timeout = timeout
 	}
 
 	if subs {
