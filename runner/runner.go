@@ -23,6 +23,7 @@ type Runner struct {
 // Init initializes the runner
 func (r *Runner) Init(c *providers.Config, providers []string, filters providers.Filters) error {
 	r.threads = c.Threads
+	var initErr error
 	for _, name := range providers {
 		switch name {
 		case "urlscan":
@@ -34,13 +35,15 @@ func (r *Runner) Init(c *providers.Config, providers []string, filters providers
 		case "commoncrawl":
 			cc, err := commoncrawl.New(c, filters)
 			if err != nil {
-				return fmt.Errorf("error instantiating commoncrawl: %v\n", err)
+				// the remaining providers can still run
+				initErr = fmt.Errorf("error instantiating commoncrawl: %v\n", err)
+				continue
 			}
 			r.Providers = append(r.Providers, cc)
 		}
 	}
 
-	return nil
+	return initErr
 }
 
 // Starts starts the worker
