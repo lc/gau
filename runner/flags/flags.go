@@ -15,44 +15,44 @@ import (
 	"strings"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	mapset "github.com/deckarep/golang-set/v2"
 	"github.com/lc/gau/v2/pkg/providers"
-	"github.com/lynxsecurity/pflag"
-	"github.com/lynxsecurity/viper"
 	log "github.com/sirupsen/logrus"
+	"github.com/spf13/pflag"
 	"golang.org/x/net/proxy"
 )
 
 // URLScanConfig holds URLScan-specific settings from .gau.toml.
 type URLScanConfig struct {
-	Host   string `mapstructure:"host"`
-	APIKey string `mapstructure:"apikey"`
+	Host   string `mapstructure:"host" toml:"host"`
+	APIKey string `mapstructure:"apikey" toml:"apikey"`
 }
 
 // OTXConfig holds AlienVault OTX settings from .gau.toml.
 type OTXConfig struct {
-	Host   string `mapstructure:"host"`
-	APIKey string `mapstructure:"apikey"`
+	Host   string `mapstructure:"host" toml:"host"`
+	APIKey string `mapstructure:"apikey" toml:"apikey"`
 }
 
 // Config holds merged default, TOML, and CLI configuration values.
 type Config struct {
-	Filters           providers.Filters `mapstructure:"filters"`
-	Proxy             string            `mapstructure:"proxy"`
-	Threads           uint              `mapstructure:"threads"`
-	Timeout           uint              `mapstructure:"timeout"`
-	Verbose           bool              `mapstructure:"verbose"`
-	MaxRetries        uint              `mapstructure:"retries"`
-	IncludeSubdomains bool              `mapstructure:"subdomains"`
-	RemoveParameters  bool              `mapstructure:"parameters"`
-	Insecure          bool              `mapstructure:"insecure"`
-	Providers         []string          `mapstructure:"providers"`
-	Blacklist         []string          `mapstructure:"blacklist"`
-	JSON              bool              `mapstructure:"json"`
-	URLScan           URLScanConfig     `mapstructure:"urlscan"`
-	OTX               OTXConfig         `mapstructure:"-"`
-	Outfile           string            // output file to write to
-	Version           bool              // true when --version was requested
+	Filters           providers.Filters `mapstructure:"filters" toml:"filters"`
+	Proxy             string            `mapstructure:"proxy" toml:"proxy"`
+	Threads           uint              `mapstructure:"threads" toml:"threads"`
+	Timeout           uint              `mapstructure:"timeout" toml:"timeout"`
+	Verbose           bool              `mapstructure:"verbose" toml:"verbose"`
+	MaxRetries        uint              `mapstructure:"retries" toml:"retries"`
+	IncludeSubdomains bool              `mapstructure:"subdomains" toml:"subdomains"`
+	RemoveParameters  bool              `mapstructure:"parameters" toml:"parameters"`
+	Insecure          bool              `mapstructure:"insecure" toml:"insecure"`
+	Providers         []string          `mapstructure:"providers" toml:"providers"`
+	Blacklist         []string          `mapstructure:"blacklist" toml:"blacklist"`
+	JSON              bool              `mapstructure:"json" toml:"json"`
+	URLScan           URLScanConfig     `mapstructure:"urlscan" toml:"urlscan"`
+	OTX               OTXConfig         `mapstructure:"-" toml:"-"`
+	Outfile           string            `toml:"-"` // output file to write to
+	Version           bool              `toml:"-"` // true when --version was requested
 	configErr         error
 }
 
@@ -82,6 +82,12 @@ func (c *Config) ProviderConfig() (*providers.Config, error) {
 	if urlscanHost != "" {
 		if err := validateHTTPURL(urlscanHost); err != nil {
 			return nil, fmt.Errorf("invalid urlscan.host %q: %w", urlscanHost, err)
+		}
+	}
+	otxHost := strings.TrimSpace(c.OTX.Host)
+	if otxHost != "" {
+		if err := validateHTTPURL(otxHost); err != nil {
+			return nil, fmt.Errorf("invalid otx.host %q: %w", otxHost, err)
 		}
 	}
 
@@ -151,11 +157,11 @@ func (c *Config) ProviderConfig() (*providers.Config, error) {
 		JSON:      c.JSON,
 		URLScan: providers.URLScan{
 			Host:   urlscanHost,
-			APIKey: c.URLScan.APIKey,
+			APIKey: strings.TrimSpace(c.URLScan.APIKey),
 		},
 		OTX: providers.OTX{
-			Host:   c.OTX.Host,
-			APIKey: c.OTX.APIKey,
+			Host:   otxHost,
+			APIKey: strings.TrimSpace(c.OTX.APIKey),
 		},
 	}
 
@@ -174,9 +180,8 @@ func (c *Config) ProviderConfig() (*providers.Config, error) {
 	return pc, nil
 }
 
-// Options holds parsed CLI flags and a viper instance for reading TOML config.
+// Options holds parsed CLI flags for reading and overriding TOML configuration.
 type Options struct {
-	viper *viper.Viper
 	flags *pflag.FlagSet
 }
 
@@ -230,7 +235,6 @@ func NewFromArgs(args []string, errorHandling pflag.ErrorHandling) (*Options, er
 	}
 
 	return &Options{
-		viper: viper.New(),
 		flags: fs,
 	}, nil
 }
@@ -267,22 +271,19 @@ func (o *Options) ReadConfigFile(name string) (*Config, error) {
 		return o.DefaultConfig(), fmt.Errorf("Config file %s not found, using default config", name)
 	}
 
-	o.viper.SetConfigFile(name)
-	if err := o.viper.ReadInConfig(); err != nil {
-		return o.DefaultConfig(), err
-	}
-
 	c := baseDefaults()
-	// Clear default slice before unmarshal because mapstructure (ZeroFields=false)
-	// overwrites only the prefix of an existing non-empty slice.
-	if o.viper.IsSet("providers") {
-		c.Providers = nil
+	// Decode otx separately so both [otx] tables and legacy string URLs work.
+	raw := struct {
+		*Config
+		OTX interface{} `toml:"otx"`
+	}{
+		Config: c,
 	}
-	if err := o.viper.Unmarshal(c); err != nil {
+	if _, err := toml.DecodeFile(name, &raw); err != nil {
 		return o.DefaultConfig(), err
 	}
 
-	otxCfg, err := parseOTXConfig(o.viper.Get("otx"))
+	otxCfg, err := parseOTXConfig(raw.OTX)
 	if err != nil {
 		c.configErr = err
 	} else {
@@ -334,17 +335,23 @@ func parseOTXConfig(raw interface{}) (OTXConfig, error) {
 		return OTXConfig{Host: s}, nil
 	case map[string]interface{}:
 		var cfg OTXConfig
-		if host, ok := v["host"].(string); ok {
-			host = strings.TrimSpace(host)
-			if host != "" {
-				if err := validateHTTPURL(host); err != nil {
-					return OTXConfig{}, fmt.Errorf("invalid otx.host %q: %w", host, err)
+		for k, val := range v {
+			switch strings.ToLower(k) {
+			case "host":
+				if host, ok := val.(string); ok {
+					host = strings.TrimSpace(host)
+					if host != "" {
+						if err := validateHTTPURL(host); err != nil {
+							return OTXConfig{}, fmt.Errorf("invalid otx.host %q: %w", host, err)
+						}
+						cfg.Host = host
+					}
 				}
-				cfg.Host = host
+			case "apikey":
+				if key, ok := val.(string); ok {
+					cfg.APIKey = strings.TrimSpace(key)
+				}
 			}
-		}
-		if key, ok := v["apikey"].(string); ok {
-			cfg.APIKey = strings.TrimSpace(key)
 		}
 		return cfg, nil
 	default:

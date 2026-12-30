@@ -1,6 +1,7 @@
 package flags
 
 import (
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -8,7 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lynxsecurity/pflag"
+	"github.com/lc/gau/v2/pkg/providers"
+	"github.com/spf13/pflag"
 )
 
 func writeTempConfig(t *testing.T, content string) string {
@@ -199,7 +201,7 @@ func TestFlags_URLScanHostValidation(t *testing.T) {
 	}{
 		{
 			name:       "valid_https_host_and_apikey",
-			toml:       "[urlscan]\nhost = \"https://urlscan.example.com\"\napikey = \"us-key\"\n",
+			toml:       "[urlscan]\nhost = \"https://urlscan.example.com\"\napikey = \"  us-key  \"\n",
 			wantHost:   "https://urlscan.example.com",
 			wantAPIKey: "us-key",
 		},
@@ -289,5 +291,224 @@ func TestFlags_ProxySchemes(t *testing.T) {
 				t.Fatalf("ProviderConfig(%q) unexpected error: %v", proxyURL, err)
 			}
 		})
+	}
+}
+
+func TestFlags_TOMLBackwardCompatibility(t *testing.T) {
+	t.Run("repo_gau_toml_decodes_all_fields", func(t *testing.T) {
+		repoConfig := filepath.Join("..", "..", ".gau.toml")
+		opts, err := NewFromArgs([]string{"--config", repoConfig}, pflag.ContinueOnError)
+		if err != nil {
+			t.Fatalf("NewFromArgs(): %v", err)
+		}
+		cfg, err := opts.ReadInConfig()
+		if err != nil {
+			t.Fatalf("ReadInConfig(%s): %v", repoConfig, err)
+		}
+
+		want := &Config{
+			Filters: providers.Filters{
+				From:              "",
+				To:                "",
+				MatchStatusCodes:  []string{},
+				MatchMimeTypes:    []string{},
+				FilterStatusCodes: []string{},
+				FilterMimeTypes:   []string{"image/png", "image/jpg", "image/svg+xml"},
+			},
+			Proxy:             "",
+			Threads:           2,
+			Timeout:           45,
+			Verbose:           false,
+			MaxRetries:        15,
+			IncludeSubdomains: false,
+			RemoveParameters:  false,
+			Insecure:          false,
+			Providers:         []string{"wayback", "commoncrawl", "otx", "urlscan"},
+			Blacklist:         []string{"ttf", "woff", "svg", "png", "jpg"},
+			JSON:              false,
+			URLScan:           URLScanConfig{Host: "", APIKey: ""},
+			OTX:               OTXConfig{Host: "", APIKey: ""},
+		}
+		if !reflect.DeepEqual(cfg, want) {
+			t.Errorf("decoded .gau.toml = %+v, want %+v", cfg, want)
+		}
+	})
+
+	t.Run("full_toml_fixture_all_fields_non_default", func(t *testing.T) {
+		cfgPath := writeTempConfig(t, `
+proxy = "http://127.0.0.1:8080"
+threads = 8
+timeout = 30
+verbose = true
+retries = 3
+subdomains = true
+parameters = true
+insecure = true
+providers = ["wayback", "otx"]
+blacklist = ["png", "css"]
+json = true
+
+[urlscan]
+  host = "https://urlscan.example.com"
+  apikey = "  urlscan-secret  "
+
+[otx]
+  host = "https://otx.example.com"
+  apikey = "  otx-secret  "
+
+[filters]
+  from = "202001"
+  to = "202312"
+  matchstatuscodes = ["200", "301"]
+  matchmimetypes = ["text/html"]
+  filterstatuscodes = ["404", "500"]
+  filtermimetypes = ["image/png", "image/svg+xml"]
+`)
+		opts, err := NewFromArgs([]string{"--config", cfgPath}, pflag.ContinueOnError)
+		if err != nil {
+			t.Fatalf("NewFromArgs(): %v", err)
+		}
+		cfg, err := opts.ReadInConfig()
+		if err != nil {
+			t.Fatalf("ReadInConfig(): %v", err)
+		}
+
+		want := &Config{
+			Filters: providers.Filters{
+				From:              "202001",
+				To:                "202312",
+				MatchStatusCodes:  []string{"200", "301"},
+				MatchMimeTypes:    []string{"text/html"},
+				FilterStatusCodes: []string{"404", "500"},
+				FilterMimeTypes:   []string{"image/png", "image/svg+xml"},
+			},
+			Proxy:             "http://127.0.0.1:8080",
+			Threads:           8,
+			Timeout:           30,
+			Verbose:           true,
+			MaxRetries:        3,
+			IncludeSubdomains: true,
+			RemoveParameters:  true,
+			Insecure:          true,
+			Providers:         []string{"wayback", "otx"},
+			Blacklist:         []string{"png", "css"},
+			JSON:              true,
+			URLScan:           URLScanConfig{Host: "https://urlscan.example.com", APIKey: "  urlscan-secret  "},
+			OTX:               OTXConfig{Host: "https://otx.example.com", APIKey: "otx-secret"},
+		}
+		if !reflect.DeepEqual(cfg, want) {
+			t.Errorf("decoded full fixture = %+v, want %+v", cfg, want)
+		}
+
+		pc, err := cfg.ProviderConfig()
+		if err != nil {
+			t.Fatalf("ProviderConfig(): %v", err)
+		}
+		if pc.URLScan.APIKey != "urlscan-secret" {
+			t.Errorf("URLScan.APIKey = %q, want trimmed %q", pc.URLScan.APIKey, "urlscan-secret")
+		}
+		if pc.OTX.Host != "https://otx.example.com" || pc.OTX.APIKey != "otx-secret" {
+			t.Errorf("OTX = %+v, want Host=https://otx.example.com APIKey=otx-secret", pc.OTX)
+		}
+	})
+
+	t.Run("missing_config_returns_defaults_and_message", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "does-not-exist.toml")
+		opts, err := NewFromArgs([]string{"--config", missing, "--threads", "7"}, pflag.ContinueOnError)
+		if err != nil {
+			t.Fatalf("NewFromArgs(): %v", err)
+		}
+		cfg, err := opts.ReadInConfig()
+		if err == nil {
+			t.Fatal("ReadInConfig() error = nil, want not-found error")
+		}
+		wantMsg := "Config file " + missing + " not found, using default config"
+		if err.Error() != wantMsg {
+			t.Errorf("error = %q, want %q", err.Error(), wantMsg)
+		}
+		if cfg.Threads != 7 || cfg.Timeout != 45 {
+			t.Errorf("fallback config = (threads=%d, timeout=%d), want (7, 45)", cfg.Threads, cfg.Timeout)
+		}
+	})
+
+	t.Run("malformed_toml_falls_back_to_defaults_and_returns_error", func(t *testing.T) {
+		cfgPath := writeTempConfig(t, "threads = [unclosed\n")
+		opts, err := NewFromArgs([]string{"--config", cfgPath, "--threads", "3"}, pflag.ContinueOnError)
+		if err != nil {
+			t.Fatalf("NewFromArgs(): %v", err)
+		}
+		cfg, err := opts.ReadInConfig()
+		if err == nil {
+			t.Fatal("ReadInConfig() error = nil, want TOML parse error")
+		}
+		if cfg.Threads != 3 || cfg.Timeout != 45 {
+			t.Errorf("fallback config = (threads=%d, timeout=%d), want (3, 45)", cfg.Threads, cfg.Timeout)
+		}
+		if want := []string{"wayback", "commoncrawl", "otx", "urlscan"}; !reflect.DeepEqual(cfg.Providers, want) {
+			t.Errorf("fallback Providers = %v, want %v", cfg.Providers, want)
+		}
+	})
+}
+
+func TestFlags_CLIBackwardCompatibility(t *testing.T) {
+	t.Run("interspersed_flags_and_single_letter_o_flag", func(t *testing.T) {
+		opts, err := NewFromArgs([]string{"example.com", "--subs", "--o", "out.txt", "--blacklist", "png,jpg"}, pflag.ContinueOnError)
+		if err != nil {
+			t.Fatalf("NewFromArgs(): %v", err)
+		}
+		if want := []string{"example.com"}; !reflect.DeepEqual(opts.Args(), want) {
+			t.Errorf("Args() = %v, want %v", opts.Args(), want)
+		}
+		cfg := opts.DefaultConfig()
+		if !cfg.IncludeSubdomains {
+			t.Error("IncludeSubdomains = false, want true")
+		}
+		if cfg.Outfile != "out.txt" {
+			t.Errorf("Outfile = %q, want %q", cfg.Outfile, "out.txt")
+		}
+		if want := []string{"png", "jpg"}; !reflect.DeepEqual(cfg.Blacklist, want) {
+			t.Errorf("Blacklist = %v, want %v", cfg.Blacklist, want)
+		}
+	})
+
+	t.Run("single_letter_o_flag_equals_syntax", func(t *testing.T) {
+		opts, err := NewFromArgs([]string{"--o=results.txt", "example.org"}, pflag.ContinueOnError)
+		if err != nil {
+			t.Fatalf("NewFromArgs(): %v", err)
+		}
+		if cfg := opts.DefaultConfig(); cfg.Outfile != "results.txt" {
+			t.Errorf("Outfile = %q, want %q", cfg.Outfile, "results.txt")
+		}
+	})
+
+	for _, helpFlag := range []string{"-h", "--help"} {
+		t.Run("help_flag_"+helpFlag, func(t *testing.T) {
+			_, err := NewFromArgs([]string{helpFlag}, pflag.ContinueOnError)
+			if !errors.Is(err, pflag.ErrHelp) {
+				t.Fatalf("NewFromArgs(%q) error = %v, want pflag.ErrHelp", helpFlag, err)
+			}
+		})
+	}
+
+	t.Run("unknown_flag_returns_error", func(t *testing.T) {
+		_, err := NewFromArgs([]string{"--definitely-unknown-flag"}, pflag.ContinueOnError)
+		if err == nil {
+			t.Fatal("NewFromArgs(--definitely-unknown-flag) error = nil, want unknown flag error")
+		}
+		if !strings.Contains(err.Error(), "unknown flag") {
+			t.Errorf("error = %q, want substring %q", err.Error(), "unknown flag")
+		}
+	})
+}
+
+func TestFlags_ProgrammaticOTXHostValidation(t *testing.T) {
+	cfg := &Config{
+		Threads: 1,
+		Timeout: 45,
+		OTX:     OTXConfig{Host: "not-a-url"},
+	}
+	_, err := cfg.ProviderConfig()
+	if err == nil || !strings.Contains(err.Error(), "invalid otx.host") {
+		t.Fatalf("ProviderConfig() error = %v, want substring %q", err, "invalid otx.host")
 	}
 }

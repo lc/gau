@@ -9,12 +9,12 @@ import (
 // Filters configures server-side status code, MIME type, and date-range
 // filters supported by Wayback and Common Crawl CDX APIs.
 type Filters struct {
-	From              string   `mapstructure:"from"`
-	To                string   `mapstructure:"to"`
-	MatchStatusCodes  []string `mapstructure:"matchstatuscodes"`
-	MatchMimeTypes    []string `mapstructure:"matchmimetypes"`
-	FilterStatusCodes []string `mapstructure:"filterstatuscodes"`
-	FilterMimeTypes   []string `mapstructure:"filtermimetypes"`
+	From              string   `mapstructure:"from" toml:"from"`
+	To                string   `mapstructure:"to" toml:"to"`
+	MatchStatusCodes  []string `mapstructure:"matchstatuscodes" toml:"matchstatuscodes"`
+	MatchMimeTypes    []string `mapstructure:"matchmimetypes" toml:"matchmimetypes"`
+	FilterStatusCodes []string `mapstructure:"filterstatuscodes" toml:"filterstatuscodes"`
+	FilterMimeTypes   []string `mapstructure:"filtermimetypes" toml:"filtermimetypes"`
 }
 
 // GetParameters encodes Filters as CDX query parameters (prefixed with "&"

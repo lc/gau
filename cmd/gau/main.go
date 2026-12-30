@@ -17,8 +17,8 @@ import (
 	"github.com/lc/gau/v2/pkg/providers"
 	"github.com/lc/gau/v2/runner"
 	"github.com/lc/gau/v2/runner/flags"
-	"github.com/lynxsecurity/pflag"
 	log "github.com/sirupsen/logrus"
+	"github.com/spf13/pflag"
 )
 
 func main() {
