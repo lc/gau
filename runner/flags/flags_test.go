@@ -75,6 +75,21 @@ func TestFlags_EmptyAndPartialTOMLKeepDefaults(t *testing.T) {
 		}
 	})
 
+	t.Run("toml_providers_replaces_default_slice_completely", func(t *testing.T) {
+		cfgPath := writeTempConfig(t, `providers = ["urlscan"]`)
+		opts, err := NewFromArgs([]string{"--config", cfgPath}, pflag.ContinueOnError)
+		if err != nil {
+			t.Fatalf("NewFromArgs(): %v", err)
+		}
+		cfg, err := opts.ReadInConfig()
+		if err != nil {
+			t.Fatalf("ReadInConfig(): %v", err)
+		}
+		if want := []string{"urlscan"}; !reflect.DeepEqual(cfg.Providers, want) {
+			t.Errorf("Providers = %v, want %v (must not retain trailing default elements)", cfg.Providers, want)
+		}
+	})
+
 	t.Run("cli_filter_merges_without_wiping_toml_filters", func(t *testing.T) {
 		cfgPath := writeTempConfig(t, `
 threads = 4

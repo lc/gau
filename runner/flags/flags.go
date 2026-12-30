@@ -267,6 +267,11 @@ func (o *Options) ReadConfigFile(name string) (*Config, error) {
 	}
 
 	c := baseDefaults()
+	// Clear default slice before unmarshal because mapstructure (ZeroFields=false)
+	// overwrites only the prefix of an existing non-empty slice.
+	if o.viper.IsSet("providers") {
+		c.Providers = nil
+	}
 	if err := o.viper.Unmarshal(c); err != nil {
 		return o.DefaultConfig(), err
 	}
