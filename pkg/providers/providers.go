@@ -13,7 +13,7 @@ import (
 )
 
 // Version is the current gau release version reported by --version.
-const Version = `2.2.4`
+const Version = `2.3.0`
 
 // Provider is a generic interface for all archive fetchers.
 type Provider interface {
