@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -272,10 +273,17 @@ func (o *Options) ReadConfigFile(name string) (*Config, error) {
 	}
 
 	c := baseDefaults()
-	// Decode otx separately so both [otx] tables and legacy string URLs work.
+	// Decode otx, uint fields, and filters via an inline wrapper so both [otx]
+	// tables and legacy URL strings work, negative integers cannot wrap uint64,
+	// and numeric status codes/dates (e.g. [200, 301]) remain compatible with
+	// configs written for viper's weak typing.
 	raw := struct {
 		*Config
-		OTX interface{} `toml:"otx"`
+		Threads    *int64       `toml:"threads"`
+		Timeout    *int64       `toml:"timeout"`
+		MaxRetries *int64       `toml:"retries"`
+		Filters    *tomlFilters `toml:"filters"`
+		OTX        interface{}  `toml:"otx"`
 	}{
 		Config: c,
 	}
@@ -283,11 +291,35 @@ func (o *Options) ReadConfigFile(name string) (*Config, error) {
 		return o.DefaultConfig(), err
 	}
 
-	otxCfg, err := parseOTXConfig(raw.OTX)
-	if err != nil {
+	if err := applyNonNegativeUint("threads", raw.Threads, &c.Threads); err != nil {
 		c.configErr = err
-	} else {
-		c.OTX = otxCfg
+	}
+	if c.configErr == nil {
+		if err := applyNonNegativeUint("timeout", raw.Timeout, &c.Timeout); err != nil {
+			c.configErr = err
+		}
+	}
+	if c.configErr == nil {
+		if err := applyNonNegativeUint("retries", raw.MaxRetries, &c.MaxRetries); err != nil {
+			c.configErr = err
+		}
+	}
+	if c.configErr == nil && raw.Filters != nil {
+		filters, err := raw.Filters.toProvidersFilters()
+		if err != nil {
+			c.configErr = err
+		} else {
+			c.Filters = filters
+		}
+	}
+
+	if c.configErr == nil {
+		otxCfg, err := parseOTXConfig(raw.OTX)
+		if err != nil {
+			c.configErr = err
+		} else {
+			c.OTX = otxCfg
+		}
 	}
 
 	o.applyChangedFlags(c)
@@ -338,19 +370,23 @@ func parseOTXConfig(raw interface{}) (OTXConfig, error) {
 		for k, val := range v {
 			switch strings.ToLower(k) {
 			case "host":
-				if host, ok := val.(string); ok {
-					host = strings.TrimSpace(host)
-					if host != "" {
-						if err := validateHTTPURL(host); err != nil {
-							return OTXConfig{}, fmt.Errorf("invalid otx.host %q: %w", host, err)
-						}
-						cfg.Host = host
+				host, ok := val.(string)
+				if !ok {
+					return OTXConfig{}, fmt.Errorf("invalid otx.host type %T: expected string", val)
+				}
+				host = strings.TrimSpace(host)
+				if host != "" {
+					if err := validateHTTPURL(host); err != nil {
+						return OTXConfig{}, fmt.Errorf("invalid otx.host %q: %w", host, err)
 					}
+					cfg.Host = host
 				}
 			case "apikey":
-				if key, ok := val.(string); ok {
-					cfg.APIKey = strings.TrimSpace(key)
+				key, ok := val.(string)
+				if !ok {
+					return OTXConfig{}, fmt.Errorf("invalid otx.apikey type %T: expected string", val)
 				}
+				cfg.APIKey = strings.TrimSpace(key)
 			}
 		}
 		return cfg, nil
@@ -368,6 +404,81 @@ func validateHTTPURL(raw string) error {
 	if (scheme != "http" && scheme != "https") || u.Host == "" {
 		return errors.New("URL must include http:// or https:// scheme and host")
 	}
+	return nil
+}
+
+type tomlFilters struct {
+	From              interface{}   `toml:"from"`
+	To                interface{}   `toml:"to"`
+	MatchStatusCodes  []interface{} `toml:"matchstatuscodes"`
+	MatchMimeTypes    []string      `toml:"matchmimetypes"`
+	FilterStatusCodes []interface{} `toml:"filterstatuscodes"`
+	FilterMimeTypes   []string      `toml:"filtermimetypes"`
+}
+
+func (f *tomlFilters) toProvidersFilters() (providers.Filters, error) {
+	from, err := toStringOrInt("filters.from", f.From)
+	if err != nil {
+		return providers.Filters{}, err
+	}
+	to, err := toStringOrInt("filters.to", f.To)
+	if err != nil {
+		return providers.Filters{}, err
+	}
+	mc, err := toStringSlice("filters.matchstatuscodes", f.MatchStatusCodes)
+	if err != nil {
+		return providers.Filters{}, err
+	}
+	fc, err := toStringSlice("filters.filterstatuscodes", f.FilterStatusCodes)
+	if err != nil {
+		return providers.Filters{}, err
+	}
+	return providers.Filters{
+		From:              from,
+		To:                to,
+		MatchStatusCodes:  mc,
+		MatchMimeTypes:    f.MatchMimeTypes,
+		FilterStatusCodes: fc,
+		FilterMimeTypes:   f.FilterMimeTypes,
+	}, nil
+}
+
+func toStringOrInt(field string, raw interface{}) (string, error) {
+	switch v := raw.(type) {
+	case nil:
+		return "", nil
+	case string:
+		return v, nil
+	case int64:
+		return strconv.FormatInt(v, 10), nil
+	default:
+		return "", fmt.Errorf("invalid %s type %T: expected string or integer", field, raw)
+	}
+}
+
+func toStringSlice(field string, raw []interface{}) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	out := make([]string, 0, len(raw))
+	for _, elem := range raw {
+		s, err := toStringOrInt(field, elem)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, nil
+}
+
+func applyNonNegativeUint(field string, raw *int64, dst *uint) error {
+	if raw == nil {
+		return nil
+	}
+	if *raw < 0 {
+		return fmt.Errorf("invalid %s value %d: must be >= 0", field, *raw)
+	}
+	*dst = uint(*raw)
 	return nil
 }
 

@@ -448,6 +448,97 @@ json = true
 			t.Errorf("fallback Providers = %v, want %v", cfg.Providers, want)
 		}
 	})
+
+	t.Run("numeric_status_codes_and_case_insensitive_keys", func(t *testing.T) {
+		cfgPath := writeTempConfig(t, `
+Threads = 3
+[URLScan]
+  Host = "https://urlscan.example.com"
+  APIKey = "us-key"
+[OTX]
+  Host = "https://otx.example.com"
+  APIKey = "otx-key"
+[Filters]
+  From = 202101
+  To = 202212
+  MatchStatusCodes = [200, "301"]
+  FilterStatusCodes = [404, 500]
+`)
+		opts, err := NewFromArgs([]string{"--config", cfgPath}, pflag.ContinueOnError)
+		if err != nil {
+			t.Fatalf("NewFromArgs(): %v", err)
+		}
+		cfg, err := opts.ReadInConfig()
+		if err != nil {
+			t.Fatalf("ReadInConfig(): %v", err)
+		}
+		if cfg.Threads != 3 {
+			t.Errorf("Threads = %d, want 3", cfg.Threads)
+		}
+		if cfg.Filters.From != "202101" || cfg.Filters.To != "202212" {
+			t.Errorf("From/To = (%q, %q), want (202101, 202212)", cfg.Filters.From, cfg.Filters.To)
+		}
+		if want := []string{"200", "301"}; !reflect.DeepEqual(cfg.Filters.MatchStatusCodes, want) {
+			t.Errorf("MatchStatusCodes = %v, want %v", cfg.Filters.MatchStatusCodes, want)
+		}
+		if want := []string{"404", "500"}; !reflect.DeepEqual(cfg.Filters.FilterStatusCodes, want) {
+			t.Errorf("FilterStatusCodes = %v, want %v", cfg.Filters.FilterStatusCodes, want)
+		}
+		if cfg.URLScan.Host != "https://urlscan.example.com" || cfg.OTX.Host != "https://otx.example.com" || cfg.OTX.APIKey != "otx-key" {
+			t.Errorf("URLScan=%+v OTX=%+v", cfg.URLScan, cfg.OTX)
+		}
+	})
+
+	t.Run("toml_zero_values_override_non_zero_defaults", func(t *testing.T) {
+		cfgPath := writeTempConfig(t, "retries = 0\nproviders = []\n")
+		opts, err := NewFromArgs([]string{"--config", cfgPath}, pflag.ContinueOnError)
+		if err != nil {
+			t.Fatalf("NewFromArgs(): %v", err)
+		}
+		cfg, err := opts.ReadInConfig()
+		if err != nil {
+			t.Fatalf("ReadInConfig(): %v", err)
+		}
+		if cfg.MaxRetries != 0 {
+			t.Errorf("MaxRetries = %d, want 0", cfg.MaxRetries)
+		}
+		if len(cfg.Providers) != 0 {
+			t.Errorf("Providers = %v, want empty slice", cfg.Providers)
+		}
+	})
+
+	t.Run("negative_uint_and_invalid_otx_types_rejected", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			toml    string
+			wantErr string
+		}{
+			{name: "negative_threads", toml: "threads = -1\n", wantErr: "invalid threads value -1"},
+			{name: "negative_timeout", toml: "timeout = -5\n", wantErr: "invalid timeout value -5"},
+			{name: "negative_retries", toml: "retries = -2\n", wantErr: "invalid retries value -2"},
+			{name: "otx_wrong_type", toml: "otx = 123\n", wantErr: "invalid otx config type"},
+			{name: "otx_host_non_string", toml: "[otx]\nhost = 123\n", wantErr: "invalid otx.host type"},
+			{name: "otx_apikey_non_string", toml: "[otx]\napikey = 123\n", wantErr: "invalid otx.apikey type"},
+			{name: "otx_host_ftp_scheme", toml: "[otx]\nhost = \"ftp://otx.example.com\"\n", wantErr: "invalid otx.host"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfgPath := writeTempConfig(t, tc.toml)
+				opts, err := NewFromArgs([]string{"--config", cfgPath}, pflag.ContinueOnError)
+				if err != nil {
+					t.Fatalf("NewFromArgs(): %v", err)
+				}
+				cfg, err := opts.ReadInConfig()
+				if err != nil {
+					t.Fatalf("ReadInConfig(): %v", err)
+				}
+				_, err = cfg.ProviderConfig()
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ProviderConfig() error = %v, want substring %q", err, tc.wantErr)
+				}
+			})
+		}
+	})
 }
 
 func TestFlags_CLIBackwardCompatibility(t *testing.T) {
