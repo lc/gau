@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/lc/gau/v2/pkg/httpclient"
@@ -25,35 +26,33 @@ const (
 // verify interface compliance
 var _ providers.Provider = (*Client)(nil)
 
-// Client holds Common Crawl filter rules, configuration, and the resolved CDX API URL.
+// Client holds Common Crawl filter rules, configuration, and lazily resolved
+// CDX API endpoint state. Client is safe for concurrent Fetch calls; the first
+// Fetch discovers the latest CDX index via singleflight and caches the result.
 type Client struct {
-	filters providers.Filters
-	config  *providers.Config
-	apiURL  string
+	filters  providers.Filters
+	config   *providers.Config
+	indexURL string
+
+	mu        sync.Mutex
+	apiURL    string
+	initErr   error
+	resolving chan struct{} // non-nil while an in-flight discovery request is active; closed on completion
 }
 
-// New fetches the Common Crawl collection list over HTTPS and returns a Client
-// configured to query the latest index.
+// New returns a Client configured to lazily discover the latest Common Crawl
+// CDX index over HTTPS on its first Fetch call. New performs no network I/O
+// and always returns a nil error (kept for backward compatibility).
 func New(c *providers.Config, filters providers.Filters) (*Client, error) {
-	return newWithIndexURL(context.Background(), c, filters, defaultIndexURL)
+	return newWithIndexURL(c, filters, defaultIndexURL), nil
 }
 
-func newWithIndexURL(ctx context.Context, c *providers.Config, filters providers.Filters, indexURL string) (*Client, error) {
-	resp, err := httpclient.MakeRequest(ctx, c.Client, indexURL, c.MaxRetries, time.Duration(c.Timeout)*time.Second)
-	if err != nil {
-		return nil, err
+func newWithIndexURL(c *providers.Config, filters providers.Filters, indexURL string) *Client {
+	return &Client{
+		config:   c,
+		filters:  filters,
+		indexURL: indexURL,
 	}
-
-	var r apiResult
-	if err = json.Unmarshal(resp, &r); err != nil {
-		return nil, err
-	}
-
-	if len(r) == 0 || r[0].API == "" {
-		return nil, errors.New("failed to grab latest commoncrawl index")
-	}
-
-	return &Client{config: c, filters: filters, apiURL: r[0].API}, nil
 }
 
 // Name returns the provider identifier ("commoncrawl").
@@ -61,16 +60,22 @@ func (c *Client) Name() string {
 	return Name
 }
 
-// Fetch retrieves archived URLs for domain from Common Crawl across all pages
-// and sends them to results. It decodes NDJSON via json.NewDecoder so records
-// exceeding bufio.Scanner's 64 KiB token limit are never silently truncated.
+// Fetch lazily resolves the latest Common Crawl CDX index (if not yet cached),
+// retrieves archived URLs for domain across all pages, and sends them to
+// results. It decodes NDJSON via json.NewDecoder so records exceeding
+// bufio.Scanner's 64 KiB token limit are never silently truncated.
 func (c *Client) Fetch(ctx context.Context, domain string, results chan string) error {
 	target := providers.NormalizeDomain(domain)
 	if target == "" {
 		return nil
 	}
 
-	p, err := c.getPagination(ctx, target)
+	apiURL, err := c.resolveAPIURL(ctx)
+	if err != nil {
+		return err
+	}
+
+	p, err := c.getPagination(ctx, apiURL, target)
 	if err != nil {
 		return err
 	}
@@ -85,8 +90,8 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 		}
 
 		logrus.WithFields(logrus.Fields{"provider": Name, "page": page}).Infof("fetching %s", target)
-		apiURL := c.formatURL(target, page)
-		resp, err := httpclient.MakeRequest(ctx, c.config.Client, apiURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second)
+		reqURL := c.formatURL(apiURL, target, page)
+		resp, err := httpclient.MakeRequest(ctx, c.config.Client, reqURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second)
 		if err != nil {
 			return fmt.Errorf("failed to fetch commoncrawl(%d): %w", page, err)
 		}
@@ -114,18 +119,89 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 	return nil
 }
 
-func (c *Client) formatURL(domain string, page uint) string {
+func (c *Client) resolveAPIURL(ctx context.Context) (string, error) {
+	for {
+		c.mu.Lock()
+		if c.apiURL != "" {
+			u := c.apiURL
+			c.mu.Unlock()
+			return u, nil
+		}
+		if c.initErr != nil {
+			err := c.initErr
+			c.mu.Unlock()
+			return "", err
+		}
+		if waitCh := c.resolving; waitCh != nil {
+			c.mu.Unlock()
+			select {
+			case <-waitCh:
+				continue
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			c.mu.Unlock()
+			return "", err
+		}
+
+		done := make(chan struct{})
+		c.resolving = done
+		c.mu.Unlock()
+
+		return c.runDiscovery(ctx, done)
+	}
+}
+
+func (c *Client) runDiscovery(ctx context.Context, done chan struct{}) (apiURL string, err error) {
+	defer func() {
+		c.mu.Lock()
+		if err == nil && apiURL != "" {
+			c.apiURL = apiURL
+		} else if err != nil && ctx.Err() == nil {
+			// Cache non-cancellation failures so subsequent domains do not
+			// repeatedly hammer an unreachable collinfo.json endpoint.
+			c.initErr = err
+		}
+		c.resolving = nil
+		close(done)
+		c.mu.Unlock()
+	}()
+
+	return c.fetchIndexURL(ctx)
+}
+
+func (c *Client) fetchIndexURL(ctx context.Context) (string, error) {
+	resp, err := httpclient.MakeRequest(ctx, c.config.Client, c.indexURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second)
+	if err != nil {
+		return "", err
+	}
+
+	var r apiResult
+	if err = json.Unmarshal(resp, &r); err != nil {
+		return "", err
+	}
+
+	if len(r) == 0 || r[0].API == "" {
+		return "", errors.New("failed to grab latest commoncrawl index")
+	}
+
+	return r[0].API, nil
+}
+
+func (c *Client) formatURL(apiURL, domain string, page uint) string {
 	pattern := url.QueryEscape(domain) + "/*"
 	if c.config.IncludeSubdomains {
 		pattern = "*." + pattern
 	}
 
 	filterParams := c.filters.GetParameters(false)
-	return fmt.Sprintf("%s?url=%s&output=json&fl=url&page=%d", c.apiURL, pattern, page) + filterParams
+	return fmt.Sprintf("%s?url=%s&output=json&fl=url&page=%d", apiURL, pattern, page) + filterParams
 }
 
-func (c *Client) getPagination(ctx context.Context, domain string) (r paginationResult, err error) {
-	pageURL := fmt.Sprintf("%s&showNumPages=true", c.formatURL(domain, 0))
+func (c *Client) getPagination(ctx context.Context, apiURL, domain string) (r paginationResult, err error) {
+	pageURL := fmt.Sprintf("%s&showNumPages=true", c.formatURL(apiURL, domain, 0))
 	resp, err := httpclient.MakeRequest(ctx, c.config.Client, pageURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second)
 	if err != nil {
 		return r, err

@@ -2,6 +2,7 @@ package otx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lc/gau/v2/pkg/httpclient"
 	"github.com/lc/gau/v2/pkg/providers"
 )
 
@@ -118,5 +120,53 @@ func TestOTX_EscapesPathTraversal(t *testing.T) {
 	got := c.formatURL("a..b/../../admin", 1)
 	if strings.Contains(got, "/../../") {
 		t.Fatalf("formatURL() did not escape path traversal: %q", got)
+	}
+}
+
+func TestOTX_403WithoutAPIKeyIncludesConfigHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(&providers.Config{
+		Client:  srv.Client(),
+		Timeout: 5,
+		OTX:     providers.OTX{Host: srv.URL},
+	})
+
+	err := c.Fetch(context.Background(), "example.com", make(chan string, 1))
+	if err == nil {
+		t.Fatal("Fetch() expected 403 error, got nil")
+	}
+	if !errors.Is(err, httpclient.ErrNon200Response) {
+		t.Fatalf("Fetch() error = %v, want errors.Is(err, httpclient.ErrNon200Response)", err)
+	}
+	if !strings.Contains(err.Error(), "[otx] apikey") {
+		t.Fatalf("Fetch() error = %q, want config hint containing %q", err.Error(), "[otx] apikey")
+	}
+}
+
+func TestOTX_403WithAPIKeyOmitsMissingKeyHint(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	c := New(&providers.Config{
+		Client:  srv.Client(),
+		Timeout: 5,
+		OTX:     providers.OTX{Host: srv.URL, APIKey: "configured-key"},
+	})
+
+	err := c.Fetch(context.Background(), "example.com", make(chan string, 1))
+	if err == nil {
+		t.Fatal("Fetch() expected 403 error, got nil")
+	}
+	if !errors.Is(err, httpclient.ErrNon200Response) {
+		t.Fatalf("Fetch() error = %v, want errors.Is(err, httpclient.ErrNon200Response)", err)
+	}
+	if strings.Contains(err.Error(), "[otx] apikey") {
+		t.Fatalf("Fetch() error = %q, must not suggest configuring [otx] apikey when key is already set", err.Error())
 	}
 }

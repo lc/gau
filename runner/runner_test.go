@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,11 +20,13 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestInit_KeepsRemainingProvidersWhenCommonCrawlFails(t *testing.T) {
+	var transportCalls atomic.Int32
 	c := &providers.Config{
 		Threads: 2,
 		Timeout: 1,
 		Client: &http.Client{
 			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				transportCalls.Add(1)
 				return nil, errors.New("commoncrawl unavailable")
 			}),
 		},
@@ -31,15 +34,18 @@ func TestInit_KeepsRemainingProvidersWhenCommonCrawlFails(t *testing.T) {
 
 	r := new(Runner)
 	err := r.Init(c, []string{"wayback", "commoncrawl", "otx", "urlscan"}, providers.Filters{})
-	if err == nil || !strings.Contains(err.Error(), "commoncrawl") {
-		t.Fatalf("Init() error = %v, want commoncrawl error", err)
+	if err != nil {
+		t.Fatalf("Init() unexpected error: %v (commoncrawl discovery must be lazy and perform no startup I/O)", err)
+	}
+	if got := transportCalls.Load(); got != 0 {
+		t.Fatalf("Init() made %d HTTP requests, want 0", got)
 	}
 
 	var got []string
 	for _, p := range r.Providers {
 		got = append(got, p.Name())
 	}
-	want := []string{"wayback", "otx", "urlscan"}
+	want := []string{"wayback", "commoncrawl", "otx", "urlscan"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Providers = %v, want %v", got, want)
 	}

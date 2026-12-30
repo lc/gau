@@ -4,7 +4,9 @@ package otx
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"time"
 
@@ -58,7 +60,9 @@ func (c *Client) Name() string {
 
 // Fetch retrieves archived URLs for domain from AlienVault OTX and filters
 // returned entries with providers.InScope so --subs semantics are strictly
-// enforced for both apex domains and subdomains.
+// enforced for both apex domains and subdomains. When OTX responds with HTTP
+// 403 and no API key is configured, the returned error includes a hint to set
+// [otx] apikey in ~/.gau.toml while still wrapping the underlying StatusError.
 func (c *Client) Fetch(ctx context.Context, domain string, results chan string) error {
 	target := providers.NormalizeDomain(domain)
 	if target == "" {
@@ -82,6 +86,10 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 		apiURL := c.formatURL(target, page)
 		resp, err := httpclient.MakeRequest(ctx, c.config.Client, apiURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second, headers...)
 		if err != nil {
+			var statusErr *httpclient.StatusError
+			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusForbidden && c.config.OTX.APIKey == "" {
+				return fmt.Errorf("failed to fetch alienvault(%d): authentication required (configure [otx] apikey in ~/.gau.toml): %w", page, err)
+			}
 			return fmt.Errorf("failed to fetch alienvault(%d): %w", page, err)
 		}
 
