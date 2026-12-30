@@ -173,7 +173,11 @@ func (c *Client) runDiscovery(ctx context.Context, done chan struct{}) (apiURL s
 }
 
 func (c *Client) fetchIndexURL(ctx context.Context) (string, error) {
-	resp, err := httpclient.MakeRequest(ctx, c.config.Client, c.indexURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second)
+	// collinfo.json runs once per run; capping discovery retries prevents a dead
+	// index.commoncrawl.org returning EOF/timeout from stalling gau.Wait() for
+	// minutes when users configure high retries (e.g. 15) for page fetches.
+	discoveryRetries := min(c.config.MaxRetries, uint(2))
+	resp, err := httpclient.MakeRequest(ctx, c.config.Client, c.indexURL, discoveryRetries, time.Duration(c.config.Timeout)*time.Second)
 	if err != nil {
 		return "", err
 	}

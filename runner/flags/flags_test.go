@@ -319,7 +319,7 @@ func TestFlags_TOMLBackwardCompatibility(t *testing.T) {
 			Threads:           2,
 			Timeout:           45,
 			Verbose:           false,
-			MaxRetries:        15,
+			MaxRetries:        5,
 			IncludeSubdomains: false,
 			RemoveParameters:  false,
 			Insecure:          false,

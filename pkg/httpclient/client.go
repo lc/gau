@@ -4,13 +4,17 @@ package httpclient
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -63,10 +67,12 @@ func (e *StatusError) Unwrap() error {
 }
 
 // MakeRequest performs an HTTP GET request to rawURL with up to maxRetries
-// retries on retryable failures (network/timeout errors, 408, 429, and 5xx).
-// Non-retryable 4xx responses fail immediately without retrying. A positive
-// timeout bounds each individual attempt; a zero timeout relies on ctx.
-// Caller-supplied headers override the default User-Agent and Accept headers.
+// retries on retryable failures (transient network/timeout errors, 408, 429,
+// and 5xx). Non-retryable 4xx responses and permanent network/TLS errors
+// (ECONNREFUSED, DNS not-found, and TLS verification/protocol failures) fail
+// immediately without retrying. A positive timeout bounds each individual
+// attempt; a zero timeout relies on ctx. Caller-supplied headers override the
+// default User-Agent and Accept headers.
 func MakeRequest(ctx context.Context, c *http.Client, rawURL string, maxRetries uint, timeout time.Duration, headers ...Header) ([]byte, error) {
 	if c == nil {
 		c = http.DefaultClient
@@ -120,7 +126,7 @@ func doReq(ctx context.Context, c *http.Client, rawURL string, timeout time.Dura
 		if ctx.Err() != nil {
 			return nil, 0, false, ctx.Err()
 		}
-		return nil, 0, true, err
+		return nil, 0, isRetryableNetError(err), err
 	}
 	if resp == nil {
 		return nil, 0, true, ErrNilResponse
@@ -149,6 +155,35 @@ func doReq(ctx context.Context, c *http.Client, rawURL string, timeout time.Dura
 
 func isRetryableStatus(code int) bool {
 	return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+}
+
+// isRetryableNetError reports whether a non-context transport error from
+// http.Client.Do is transient and worth retrying. Permanent connection, DNS
+// not-found, and TLS verification/protocol errors return false so callers fail
+// fast instead of sleeping through retry backoff against dead or misconfigured
+// hosts.
+func isRetryableNetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) && dnsErr.IsNotFound {
+		return false
+	}
+	var unknownAuthErr x509.UnknownAuthorityError
+	var certInvalidErr x509.CertificateInvalidError
+	var hostnameErr x509.HostnameError
+	var recordHeaderErr tls.RecordHeaderError
+	if errors.As(err, &unknownAuthErr) ||
+		errors.As(err, &certInvalidErr) ||
+		errors.As(err, &hostnameErr) ||
+		errors.As(err, &recordHeaderErr) {
+		return false
+	}
+	return true
 }
 
 func retryDelay(attempt uint, retryAfter time.Duration) time.Duration {

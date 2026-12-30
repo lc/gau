@@ -185,6 +185,29 @@ func TestCommonCrawl_DiscoveryFailureCachedAcrossDomains(t *testing.T) {
 	}
 }
 
+func TestCommonCrawl_DiscoveryCapsRetries(t *testing.T) {
+	var discoveryCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/collinfo.json" {
+			discoveryCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := &providers.Config{Client: srv.Client(), Timeout: 5, MaxRetries: 15}
+	client := newWithIndexURL(cfg, providers.Filters{}, srv.URL+"/collinfo.json")
+
+	if err := client.Fetch(context.Background(), "example.com", make(chan string, 1)); err == nil {
+		t.Fatal("Fetch() expected discovery error on HTTP 500, got nil")
+	}
+	if got := discoveryCalls.Load(); got != 3 {
+		t.Fatalf("discovery calls with MaxRetries=15 = %d, want 3 (1 initial + 2 capped retries)", got)
+	}
+}
+
 func TestCommonCrawl_LargeLineExceeding64KiBNotTruncated(t *testing.T) {
 	longURL := "https://example.com/" + strings.Repeat("a", 128*1024)
 	trailingURL := "https://example.com/after-large-record"

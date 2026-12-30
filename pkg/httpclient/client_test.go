@@ -3,15 +3,26 @@ package httpclient
 import (
 	"compress/gzip"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
 
 func withFastRetryDelay(t *testing.T, d time.Duration) {
 	t.Helper()
@@ -188,6 +199,107 @@ func TestMakeRequest_RetriesTransientNetworkError(t *testing.T) {
 	}
 	if attempts.Load() != 2 {
 		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+func TestMakeRequest_DoesNotRetryConnectionRefused(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen(): %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("ln.Close(): %v", err)
+	}
+
+	var attempts atomic.Int32
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return tr.RoundTrip(r)
+		}),
+	}
+
+	start := time.Now()
+	_, err = MakeRequest(context.Background(), client, "http://"+closedAddr, 5, 5*time.Second)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("MakeRequest() expected connection refused error, got nil")
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		t.Errorf("errors.Is(%v, ECONNREFUSED) = false, want true", err)
+	}
+	if attempts.Load() != 1 {
+		t.Errorf("attempts = %d, want 1 (must not retry ECONNREFUSED)", attempts.Load())
+	}
+	if elapsed >= time.Second {
+		t.Errorf("elapsed = %v, want < 1s (must fail fast without retry backoff)", elapsed)
+	}
+}
+
+func TestMakeRequest_DoesNotRetryTLSVerificationError(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+
+	var attempts atomic.Int32
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	t.Cleanup(tr.CloseIdleConnections)
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			attempts.Add(1)
+			return tr.RoundTrip(r)
+		}),
+	}
+
+	start := time.Now()
+	_, err := MakeRequest(context.Background(), client, srv.URL, 5, 5*time.Second)
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("MakeRequest() expected TLS verification error, got nil")
+	}
+	var unknownAuthErr x509.UnknownAuthorityError
+	if !errors.As(err, &unknownAuthErr) {
+		t.Errorf("errors.As(%v, &x509.UnknownAuthorityError) = false, want true", err)
+	}
+	if attempts.Load() != 1 {
+		t.Errorf("attempts = %d, want 1 (must not retry TLS verification failures)", attempts.Load())
+	}
+	if elapsed >= time.Second {
+		t.Errorf("elapsed = %v, want < 1s (must fail fast without retry backoff)", elapsed)
+	}
+}
+
+func TestIsRetryableNetError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "nil_error", err: nil, want: false},
+		{name: "connection_refused", err: fmt.Errorf("dial tcp: %w", syscall.ECONNREFUSED), want: false},
+		{name: "dns_not_found", err: &net.DNSError{Err: "no such host", Name: "dead.invalid", IsNotFound: true}, want: false},
+		{name: "x509_unknown_authority", err: x509.UnknownAuthorityError{}, want: false},
+		{name: "x509_certificate_invalid", err: x509.CertificateInvalidError{Reason: x509.Expired}, want: false},
+		{name: "x509_hostname_error", err: x509.HostnameError{Host: "example.com"}, want: false},
+		{name: "tls_record_header_error", err: tls.RecordHeaderError{Msg: "not TLS"}, want: false},
+		{name: "wrapped_tls_cert_verification_error", err: &tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, want: false},
+		{name: "transient_eof", err: io.EOF, want: true},
+		{name: "transient_unexpected_eof", err: io.ErrUnexpectedEOF, want: true},
+		{name: "transient_conn_reset", err: fmt.Errorf("read tcp: %w", syscall.ECONNRESET), want: true},
+		{name: "transient_dns_timeout", err: &net.DNSError{Err: "i/o timeout", Name: "example.com", IsTimeout: true, IsNotFound: false}, want: true},
+		{name: "per_attempt_deadline_exceeded", err: context.DeadlineExceeded, want: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isRetryableNetError(tc.err); got != tc.want {
+				t.Errorf("isRetryableNetError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
 	}
 }
 
