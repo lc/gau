@@ -2,10 +2,11 @@ package wayback
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
-	jsoniter "github.com/json-iterator/go"
 	"github.com/lc/gau/v2/pkg/httpclient"
 	"github.com/lc/gau/v2/pkg/providers"
 	"github.com/sirupsen/logrus"
@@ -46,7 +47,7 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 			logrus.WithFields(logrus.Fields{"provider": Name, "page": page}).Infof("fetching %s", domain)
 			apiURL := c.formatURL(domain, page)
 			// make HTTP request
-			resp, err := httpclient.MakeRequest(c.config.Client, apiURL, c.config.MaxRetries, c.config.Timeout)
+			resp, err := httpclient.MakeRequest(ctx, c.config.Client, apiURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second)
 			if err != nil {
 				if errors.Is(err, httpclient.ErrBadRequest) {
 					return nil
@@ -54,7 +55,7 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 				return fmt.Errorf("failed to fetch wayback results page %d: %s", page, err)
 			}
 			var result waybackResult
-			if err = jsoniter.Unmarshal(resp, &result); err != nil {
+			if err = json.Unmarshal(resp, &result); err != nil {
 				return fmt.Errorf("failed to decode wayback results for page %d: %s", page, err)
 			}
 

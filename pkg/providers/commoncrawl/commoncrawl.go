@@ -4,10 +4,11 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
-	jsoniter "github.com/json-iterator/go"
 	"github.com/lc/gau/v2/pkg/httpclient"
 	"github.com/lc/gau/v2/pkg/providers"
 	"github.com/sirupsen/logrus"
@@ -30,13 +31,13 @@ type Client struct {
 
 func New(c *providers.Config, filters providers.Filters) (*Client, error) {
 	// Fetch the list of available CommonCrawl Api URLs.
-	resp, err := httpclient.MakeRequest(c.Client, "http://index.commoncrawl.org/collinfo.json", c.MaxRetries, c.Timeout)
+	resp, err := httpclient.MakeRequest(context.Background(), c.Client, "http://index.commoncrawl.org/collinfo.json", c.MaxRetries, time.Duration(c.Timeout)*time.Second)
 	if err != nil {
 		return nil, err
 	}
 
 	var r apiResult
-	if err = jsoniter.Unmarshal(resp, &r); err != nil {
+	if err = json.Unmarshal(resp, &r); err != nil {
 		return nil, err
 	}
 
@@ -71,7 +72,7 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 		default:
 			logrus.WithFields(logrus.Fields{"provider": Name, "page": page}).Infof("fetching %s", domain)
 			apiURL := c.formatURL(domain, page)
-			resp, err := httpclient.MakeRequest(c.config.Client, apiURL, c.config.MaxRetries, c.config.Timeout)
+			resp, err := httpclient.MakeRequest(ctx, c.config.Client, apiURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second)
 			if err != nil {
 				return fmt.Errorf("failed to fetch commoncrawl(%d): %s", page, err)
 			}
@@ -79,7 +80,7 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 			sc := bufio.NewScanner(bytes.NewReader(resp))
 			for sc.Scan() {
 				var res apiResponse
-				if err := jsoniter.Unmarshal(sc.Bytes(), &res); err != nil {
+				if err := json.Unmarshal(sc.Bytes(), &res); err != nil {
 					return fmt.Errorf("failed to decode commoncrawl result:  %s", err)
 				}
 				if res.Error != "" {
@@ -108,11 +109,11 @@ func (c *Client) getPagination(domain string) (r paginationResult, err error) {
 	url := fmt.Sprintf("%s&showNumPages=true", c.formatURL(domain, 0))
 	var resp []byte
 
-	resp, err = httpclient.MakeRequest(c.config.Client, url, c.config.MaxRetries, c.config.Timeout)
+	resp, err = httpclient.MakeRequest(context.Background(), c.config.Client, url, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second)
 	if err != nil {
 		return
 	}
 
-	err = jsoniter.Unmarshal(resp, &r)
+	err = json.Unmarshal(resp, &r)
 	return
 }

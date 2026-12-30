@@ -3,10 +3,11 @@ package urlscan
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
-	jsoniter "github.com/json-iterator/go"
 	"github.com/lc/gau/v2/pkg/httpclient"
 	"github.com/lc/gau/v2/pkg/providers"
 	"github.com/sirupsen/logrus"
@@ -48,12 +49,12 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 		default:
 			logrus.WithFields(logrus.Fields{"provider": Name, "page": page}).Infof("fetching %s", domain)
 			apiURL := c.formatURL(domain, searchAfter)
-			resp, err := httpclient.MakeRequest(c.config.Client, apiURL, c.config.MaxRetries, c.config.Timeout, header)
+			resp, err := httpclient.MakeRequest(ctx, c.config.Client, apiURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second, header)
 			if err != nil {
 				return fmt.Errorf("failed to fetch urlscan: %s", err)
 			}
 			var result apiResponse
-			decoder := jsoniter.NewDecoder(bytes.NewReader(resp))
+			decoder := json.NewDecoder(bytes.NewReader(resp))
 			decoder.UseNumber()
 			if err = decoder.Decode(&result); err != nil {
 				return fmt.Errorf("failed to decode urlscan result:  %s", err)

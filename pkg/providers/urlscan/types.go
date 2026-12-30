@@ -1,9 +1,8 @@
 package urlscan
 
 import (
+	"encoding/json"
 	"strings"
-
-	jsoniter "github.com/json-iterator/go"
 )
 
 var _BaseURL = "https://urlscan.io/"
@@ -33,7 +32,7 @@ func parseSort(sort []interface{}) string {
 		switch v := t.(type) {
 		case string:
 			sortParam = append(sortParam, v)
-		case jsoniter.Number:
+		case json.Number:
 			sortParam = append(sortParam, v.String())
 		}
 	}

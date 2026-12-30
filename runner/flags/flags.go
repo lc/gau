@@ -1,14 +1,16 @@
 package flags
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
+	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	mapset "github.com/deckarep/golang-set/v2"
@@ -16,8 +18,7 @@ import (
 	"github.com/lynxsecurity/pflag"
 	"github.com/lynxsecurity/viper"
 	log "github.com/sirupsen/logrus"
-	"github.com/valyala/fasthttp"
-	"github.com/valyala/fasthttp/fasthttpproxy"
+	"golang.org/x/net/proxy"
 )
 
 type URLScanConfig struct {
@@ -34,6 +35,7 @@ type Config struct {
 	MaxRetries        uint              `mapstructure:"retries"`
 	IncludeSubdomains bool              `mapstructure:"subdomains"`
 	RemoveParameters  bool              `mapstructure:"parameters"`
+	Insecure          bool              `mapstructure:"insecure"`
 	Providers         []string          `mapstructure:"providers"`
 	Blacklist         []string          `mapstructure:"blacklist"`
 	JSON              bool              `mapstructure:"json"`
@@ -43,20 +45,57 @@ type Config struct {
 }
 
 func (c *Config) ProviderConfig() (*providers.Config, error) {
-	var dialer fasthttp.DialFunc
+	dialTimeout := time.Duration(c.Timeout) * time.Second
+	if dialTimeout <= 0 {
+		dialTimeout = 45 * time.Second
+	}
+	baseDialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+	}
+
+	maxIdlePerHost := int(c.Threads)
+	if maxIdlePerHost < 8 {
+		maxIdlePerHost = 8
+	}
+
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           baseDialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          maxIdlePerHost * 4,
+		MaxIdleConnsPerHost:   maxIdlePerHost,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: c.Insecure,
+		},
+	}
 
 	if c.Proxy != "" {
-		parse, err := url.Parse(c.Proxy)
+		parsed, err := url.Parse(c.Proxy)
 		if err != nil {
 			return nil, fmt.Errorf("proxy url: %v", err)
 		}
-		switch parse.Scheme {
-		case "http":
-			dialer = fasthttpproxy.FasthttpHTTPDialer(strings.ReplaceAll(c.Proxy, "http://", ""))
-		case "socks5":
-			dialer = fasthttpproxy.FasthttpSocksDialer(c.Proxy)
+		switch parsed.Scheme {
+		case "http", "https":
+			transport.Proxy = http.ProxyURL(parsed)
+		case "socks5", "socks5h":
+			dialer, err := proxy.FromURL(parsed, baseDialer)
+			if err != nil {
+				return nil, fmt.Errorf("socks5 proxy: %v", err)
+			}
+			transport.Proxy = nil
+			if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
+				transport.DialContext = ctxDialer.DialContext
+			} else {
+				transport.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+					return dialer.Dial(network, addr)
+				}
+			}
 		default:
-			return nil, fmt.Errorf("unsupported proxy scheme: %s", parse.Scheme)
+			return nil, fmt.Errorf("unsupported proxy scheme: %s", parsed.Scheme)
 		}
 	}
 
@@ -66,11 +105,9 @@ func (c *Config) ProviderConfig() (*providers.Config, error) {
 		MaxRetries:        c.MaxRetries,
 		IncludeSubdomains: c.IncludeSubdomains,
 		RemoveParameters:  c.RemoveParameters,
-		Client: &fasthttp.Client{
-			TLSConfig: &tls.Config{
-				InsecureSkipVerify: true,
-			},
-			Dial: dialer,
+		Insecure:          c.Insecure,
+		Client: &http.Client{
+			Transport: transport,
 		},
 		Providers: c.Providers,
 		Output:    c.Outfile,
@@ -79,7 +116,9 @@ func (c *Config) ProviderConfig() (*providers.Config, error) {
 			Host:   c.URLScan.Host,
 			APIKey: c.URLScan.APIKey,
 		},
-		OTX: c.OTX,
+		OTX: providers.OTX{
+			Host: c.OTX,
+		},
 	}
 
 	log.SetLevel(log.ErrorLevel)
@@ -110,6 +149,7 @@ func New() *Options {
 	pflag.Bool("fp", false, "remove different parameters of the same endpoint")
 	pflag.Bool("verbose", false, "show verbose output")
 	pflag.Bool("json", false, "output as json")
+	pflag.Bool("insecure", false, "skip TLS certificate verification")
 
 	// filter flags
 	pflag.StringSlice("mc", []string{}, "list of status codes to match")
@@ -204,6 +244,7 @@ func (o *Options) getFlagValues(c *Config) {
 	blacklist := o.viper.GetStringSlice("blacklist")
 	subs := o.viper.GetBool("subs")
 	fp := o.viper.GetBool("fp")
+	insecure := o.viper.GetBool("insecure")
 
 	if version {
 		fmt.Printf("gau version: %s\n", providers.Version)
@@ -242,6 +283,10 @@ func (o *Options) getFlagValues(c *Config) {
 
 	if fp {
 		c.RemoveParameters = fp
+	}
+
+	if insecure {
+		c.Insecure = insecure
 	}
 
 	c.JSON = json

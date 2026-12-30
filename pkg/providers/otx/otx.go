@@ -2,10 +2,11 @@ package otx
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/bobesa/go-domain-util/domainutil"
-	jsoniter "github.com/json-iterator/go"
 	"github.com/lc/gau/v2/pkg/httpclient"
 	"github.com/lc/gau/v2/pkg/providers"
 	"github.com/sirupsen/logrus"
@@ -22,8 +23,8 @@ type Client struct {
 var _ providers.Provider = (*Client)(nil)
 
 func New(c *providers.Config) *Client {
-	if c.OTX != "" {
-		setBaseURL(c.OTX)
+	if c.OTX.Host != "" {
+		setBaseURL(c.OTX.Host)
 	}
 	return &Client{config: c}
 }
@@ -54,12 +55,12 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 		default:
 			logrus.WithFields(logrus.Fields{"provider": Name, "page": page - 1}).Infof("fetching %s", domain)
 			apiURL := c.formatURL(domain, page)
-			resp, err := httpclient.MakeRequest(c.config.Client, apiURL, c.config.MaxRetries, c.config.Timeout)
+			resp, err := httpclient.MakeRequest(ctx, c.config.Client, apiURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second)
 			if err != nil {
 				return fmt.Errorf("failed to fetch alienvault(%d): %s", page, err)
 			}
 			var result otxResult
-			if err := jsoniter.Unmarshal(resp, &result); err != nil {
+			if err := json.Unmarshal(resp, &result); err != nil {
 				return fmt.Errorf("failed to decode otx results for page %d: %s", page, err)
 			}
 
