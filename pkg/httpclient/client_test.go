@@ -26,7 +26,10 @@ func TestMakeRequest_SuccessAndGzip(t *testing.T) {
 			t.Errorf("X-Test-Key = %q, want %q", got, "secret")
 		}
 		if r.Header.Get("User-Agent") == "" {
-			t.Error("expected non-empty User-Agent header")
+			t.Error("expected non-empty default User-Agent header")
+		}
+		if got := r.Header.Get("Accept"); got != "*/*" {
+			t.Errorf("Accept = %q, want %q", got, "*/*")
 		}
 		w.Header().Set("Content-Encoding", "gzip")
 		gz := gzip.NewWriter(w)
@@ -49,6 +52,35 @@ func TestMakeRequest_SuccessAndGzip(t *testing.T) {
 	}
 	if string(got) != `{"ok":true}` {
 		t.Fatalf("MakeRequest() = %q, want %q", string(got), `{"ok":true}`)
+	}
+}
+
+func TestMakeRequest_CallerHeadersOverrideDefaults(t *testing.T) {
+	var gotUA, gotAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotUA = r.Header.Get("User-Agent")
+		gotAccept = r.Header.Get("Accept")
+		_, _ = fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(srv.Close)
+
+	_, err := MakeRequest(
+		context.Background(),
+		srv.Client(),
+		srv.URL,
+		0,
+		5*time.Second,
+		Header{Key: "User-Agent", Value: "custom-agent/1.0"},
+		Header{Key: "Accept", Value: "application/json"},
+	)
+	if err != nil {
+		t.Fatalf("MakeRequest() unexpected error: %v", err)
+	}
+	if gotUA != "custom-agent/1.0" {
+		t.Errorf("User-Agent = %q, want %q", gotUA, "custom-agent/1.0")
+	}
+	if gotAccept != "application/json" {
+		t.Errorf("Accept = %q, want %q", gotAccept, "application/json")
 	}
 }
 
@@ -75,21 +107,24 @@ func TestMakeRequest_RetriesRetryableStatuses(t *testing.T) {
 	withFastRetryDelay(t, time.Millisecond)
 
 	tests := []struct {
-		name       string
-		statusCode int
-		retryAfter string
+		name         string
+		statusCode   int
+		retryAfter   string
+		failAttempts int32
+		minElapsed   time.Duration
 	}{
-		{name: "408_request_timeout", statusCode: http.StatusRequestTimeout},
-		{name: "429_rate_limit", statusCode: http.StatusTooManyRequests},
-		{name: "500_internal_error", statusCode: http.StatusInternalServerError},
-		{name: "503_service_unavailable", statusCode: http.StatusServiceUnavailable},
+		{name: "408_request_timeout", statusCode: http.StatusRequestTimeout, failAttempts: 2},
+		{name: "429_rate_limit", statusCode: http.StatusTooManyRequests, failAttempts: 2},
+		{name: "429_rate_limit_with_retry_after", statusCode: http.StatusTooManyRequests, retryAfter: "1", failAttempts: 1, minElapsed: 900 * time.Millisecond},
+		{name: "500_internal_error", statusCode: http.StatusInternalServerError, failAttempts: 2},
+		{name: "503_service_unavailable", statusCode: http.StatusServiceUnavailable, failAttempts: 2},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var attempts atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if attempts.Add(1) < 3 {
+				if attempts.Add(1) <= tc.failAttempts {
 					if tc.retryAfter != "" {
 						w.Header().Set("Retry-After", tc.retryAfter)
 					}
@@ -100,17 +135,59 @@ func TestMakeRequest_RetriesRetryableStatuses(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 
+			start := time.Now()
 			got, err := MakeRequest(context.Background(), srv.Client(), srv.URL, 3, 5*time.Second)
+			elapsed := time.Since(start)
 			if err != nil {
 				t.Fatalf("MakeRequest() unexpected error: %v", err)
 			}
 			if string(got) != "recovered" {
 				t.Fatalf("MakeRequest() = %q, want %q", string(got), "recovered")
 			}
-			if attempts.Load() != 3 {
-				t.Fatalf("attempts = %d, want 3", attempts.Load())
+			wantAttempts := tc.failAttempts + 1
+			if attempts.Load() != wantAttempts {
+				t.Fatalf("attempts = %d, want %d", attempts.Load(), wantAttempts)
+			}
+			if tc.minElapsed > 0 && elapsed < tc.minElapsed {
+				t.Fatalf("elapsed = %v, want >= %v (Retry-After must be honored)", elapsed, tc.minElapsed)
 			}
 		})
+	}
+}
+
+func TestMakeRequest_RetriesTransientNetworkError(t *testing.T) {
+	withFastRetryDelay(t, time.Millisecond)
+
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("ResponseWriter does not implement http.Hijacker")
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			conn, _, err := hj.Hijack()
+			if err != nil {
+				t.Errorf("Hijack() error: %v", err)
+				return
+			}
+			_ = conn.Close()
+			return
+		}
+		_, _ = fmt.Fprint(w, "recovered-after-eof")
+	}))
+	t.Cleanup(srv.Close)
+
+	got, err := MakeRequest(context.Background(), srv.Client(), srv.URL, 2, 5*time.Second)
+	if err != nil {
+		t.Fatalf("MakeRequest() unexpected error: %v", err)
+	}
+	if string(got) != "recovered-after-eof" {
+		t.Fatalf("MakeRequest() = %q, want %q", string(got), "recovered-after-eof")
+	}
+	if attempts.Load() != 2 {
+		t.Fatalf("attempts = %d, want 2", attempts.Load())
 	}
 }
 

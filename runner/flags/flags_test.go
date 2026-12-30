@@ -189,6 +189,64 @@ func TestFlags_OTXConfigAndValidation(t *testing.T) {
 	}
 }
 
+func TestFlags_URLScanHostValidation(t *testing.T) {
+	tests := []struct {
+		name       string
+		toml       string
+		wantHost   string
+		wantAPIKey string
+		wantErr    string
+	}{
+		{
+			name:       "valid_https_host_and_apikey",
+			toml:       "[urlscan]\nhost = \"https://urlscan.example.com\"\napikey = \"us-key\"\n",
+			wantHost:   "https://urlscan.example.com",
+			wantAPIKey: "us-key",
+		},
+		{
+			name: "empty_host_allowed",
+			toml: "[urlscan]\nhost = \"\"\n",
+		},
+		{
+			name:    "schemeless_host_rejected",
+			toml:    "[urlscan]\nhost = \"urlscan.io\"\n",
+			wantErr: "invalid urlscan.host",
+		},
+		{
+			name:    "non_http_scheme_rejected",
+			toml:    "[urlscan]\nhost = \"ftp://urlscan.io\"\n",
+			wantErr: "invalid urlscan.host",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := writeTempConfig(t, tc.toml)
+			opts, err := NewFromArgs([]string{"--config", cfgPath}, pflag.ContinueOnError)
+			if err != nil {
+				t.Fatalf("NewFromArgs(): %v", err)
+			}
+			cfg, err := opts.ReadInConfig()
+			if err != nil {
+				t.Fatalf("ReadInConfig(): %v", err)
+			}
+			pc, err := cfg.ProviderConfig()
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("ProviderConfig() error = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ProviderConfig() unexpected error: %v", err)
+			}
+			if pc.URLScan.Host != tc.wantHost || pc.URLScan.APIKey != tc.wantAPIKey {
+				t.Errorf("URLScan = %+v, want Host=%q APIKey=%q", pc.URLScan, tc.wantHost, tc.wantAPIKey)
+			}
+		})
+	}
+}
+
 func TestFlags_ValidationGuardrails(t *testing.T) {
 	tests := []struct {
 		name    string

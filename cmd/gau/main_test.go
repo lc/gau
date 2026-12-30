@@ -114,16 +114,41 @@ providers = ["urlscan"]
 	}
 }
 
-type brokenPipeWriter struct{ err error }
+type brokenPipeWriter struct {
+	err    error
+	writes *atomic.Int32
+}
 
-func (b brokenPipeWriter) Write([]byte) (int, error) { return 0, b.err }
+func (b brokenPipeWriter) Write([]byte) (int, error) {
+	if b.writes != nil {
+		b.writes.Add(1)
+	}
+	return 0, b.err
+}
 
 func TestRun_PropagatesWriterErrorAndCancelsWorkers(t *testing.T) {
+	// Serve 250 URLs (>10 KiB total) so bufio.Writer (4 KiB buffer) flushes and
+	// fails mid-stream while workers are actively sending on the unbuffered
+	// results channel.
+	var sb strings.Builder
+	sb.WriteString(`{"results":[`)
+	const urlCount = 250
+	for i := 0; i < urlCount; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		fmt.Fprintf(&sb, `{"page":{"domain":"example.com","url":"https://example.com/resource/item-%04d?page=1"},"sort":[%d]}`, i, i+1)
+	}
+	sb.WriteString(`],"has_more":true}`)
+	payload := sb.String()
+
+	var requests atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = fmt.Fprint(w, `{"results":[
-			{"page":{"domain":"example.com","url":"https://example.com/1"},"sort":[1]},
-			{"page":{"domain":"example.com","url":"https://example.com/2"},"sort":[2]}
-		],"has_more":false}`)
+		if requests.Add(1) == 1 {
+			_, _ = fmt.Fprint(w, payload)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"results":[]}`)
 	}))
 	t.Cleanup(srv.Close)
 
@@ -134,9 +159,23 @@ providers = ["urlscan"]
 `, srv.URL))
 
 	wantErr := errors.New("write: broken pipe")
+	var writes atomic.Int32
 	var stderr bytes.Buffer
-	err := run(context.Background(), []string{"--config", cfgPath, "example.com"}, strings.NewReader(""), false, brokenPipeWriter{err: wantErr}, &stderr)
+	err := run(
+		context.Background(),
+		[]string{"--config", cfgPath, "example.com"},
+		strings.NewReader(""),
+		false,
+		brokenPipeWriter{err: wantErr, writes: &writes},
+		&stderr,
+	)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("run() error = %v, want %v", err, wantErr)
+	}
+	if writes.Load() == 0 {
+		t.Fatalf("expected brokenPipeWriter.Write to be called mid-stream, got 0 calls")
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("requests = %d, want 1 (worker should cancel before requesting next page)", requests.Load())
 	}
 }

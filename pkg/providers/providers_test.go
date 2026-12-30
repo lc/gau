@@ -63,6 +63,12 @@ func TestNormalizeDomain(t *testing.T) {
 		{name: "trailing_dot_and_spaces", raw: "  sub.example.com.  ", want: "sub.example.com"},
 		{name: "full_url_with_path_and_port", raw: "https://user:pass@Sub.Example.com:8443/path?a=1", want: "sub.example.com"},
 		{name: "host_with_path_no_scheme", raw: "example.com/foo/bar", want: "example.com"},
+		{name: "host_with_port_and_path_no_scheme", raw: "example.com:8443/path", want: "example.com"},
+		{name: "userinfo_host_port_and_path_no_scheme", raw: "user:pass@example.com:8443/path", want: "example.com"},
+		{name: "ipv6_bracketed_with_port_no_scheme", raw: "[::1]:8443/path", want: "::1"},
+		{name: "ipv6_bracketed_with_scheme_and_port", raw: "https://[2001:db8::1]:8080/api", want: "2001:db8::1"},
+		{name: "ipv6_bare_literal", raw: "2001:DB8::1", want: "2001:db8::1"},
+		{name: "path_only_returns_empty", raw: "/only/path", want: ""},
 		{name: "empty_and_whitespace", raw: "   \t\n ", want: ""},
 	}
 

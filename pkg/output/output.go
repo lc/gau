@@ -40,10 +40,11 @@ func WriteURLs(writer io.Writer, results <-chan string, blacklistMap mapset.Set[
 
 // WriteURLsJSON filters URLs from results using the same blacklist and
 // removeParameters rules as WriteURLs and writes each surviving URL as a JSON
-// object line to writer.
+// object line to writer without HTML-escaping characters such as '&'.
 func WriteURLsJSON(writer io.Writer, results <-chan string, blacklistMap mapset.Set[string], removeParameters bool) error {
 	bw := bufio.NewWriter(writer)
 	enc := json.NewEncoder(bw)
+	enc.SetEscapeHTML(false)
 	seen := make(map[string]struct{})
 	var jr JSONResult
 
@@ -60,6 +61,9 @@ func WriteURLsJSON(writer io.Writer, results <-chan string, blacklistMap mapset.
 }
 
 func shouldSkip(rawURL string, blacklistMap mapset.Set[string], seen map[string]struct{}, removeParameters bool) bool {
+	if strings.TrimSpace(rawURL) == "" {
+		return true
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return true

@@ -13,16 +13,18 @@ import (
 
 func TestWriteURLs_And_WriteURLsJSON_Parity(t *testing.T) {
 	input := []string{
+		"",
+		"   \t ",
 		"https://example.com/page?a=1",
 		"https://Example.COM/page?a=2",
 		"https://example.com/logo.PNG",
 		"https://example.com/photo.jpg?size=large",
-		"https://example.com/api/v1?x=1",
+		"https://example.com/search?a=1&b=2",
 		"http://[::1]:badport",
 	}
 	want := []string{
 		"https://example.com/page?a=1",
-		"https://example.com/api/v1?x=1",
+		"https://example.com/search?a=1&b=2",
 	}
 
 	blacklist := mapset.NewThreadUnsafeSet("png", "jpg")
@@ -44,7 +46,7 @@ func TestWriteURLs_And_WriteURLsJSON_Parity(t *testing.T) {
 		}
 	})
 
-	t.Run("json_honors_fp_and_blacklist", func(t *testing.T) {
+	t.Run("json_honors_fp_blacklist_and_unescaped_ampersand", func(t *testing.T) {
 		ch := make(chan string, len(input))
 		for _, u := range input {
 			ch <- u
@@ -56,8 +58,16 @@ func TestWriteURLs_And_WriteURLsJSON_Parity(t *testing.T) {
 			t.Fatalf("WriteURLsJSON() unexpected error: %v", err)
 		}
 
+		raw := buf.String()
+		if strings.Contains(raw, `\u0026`) {
+			t.Fatalf("WriteURLsJSON() escaped '&' as \\u0026 in raw JSON: %s", raw)
+		}
+		if !strings.Contains(raw, `"https://example.com/search?a=1&b=2"`) {
+			t.Fatalf("WriteURLsJSON() missing literal '&' in raw JSON: %s", raw)
+		}
+
 		var got []string
-		for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
 			var jr JSONResult
 			if err := json.Unmarshal([]byte(line), &jr); err != nil {
 				t.Fatalf("json.Unmarshal(%q): %v", line, err)
@@ -66,6 +76,32 @@ func TestWriteURLs_And_WriteURLsJSON_Parity(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("WriteURLsJSON() = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("skips_empty_strings_without_fp", func(t *testing.T) {
+		inputs := []string{"", "   ", "https://example.com/search?a=1&b=2"}
+		for _, asJSON := range []bool{false, true} {
+			ch := make(chan string, len(inputs))
+			for _, u := range inputs {
+				ch <- u
+			}
+			close(ch)
+
+			var buf bytes.Buffer
+			var err error
+			if asJSON {
+				err = WriteURLsJSON(&buf, ch, nil, false)
+			} else {
+				err = WriteURLs(&buf, ch, nil, false)
+			}
+			if err != nil {
+				t.Fatalf("asJSON=%v unexpected error: %v", asJSON, err)
+			}
+			lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("asJSON=%v emitted %d lines (%v), want 1", asJSON, len(lines), lines)
+			}
 		}
 	})
 }

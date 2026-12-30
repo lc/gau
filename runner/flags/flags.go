@@ -78,6 +78,12 @@ func (c *Config) ProviderConfig() (*providers.Config, error) {
 			return nil, fmt.Errorf("invalid --to date %q: expected YYYYMM", c.Filters.To)
 		}
 	}
+	urlscanHost := strings.TrimSpace(c.URLScan.Host)
+	if urlscanHost != "" {
+		if err := validateHTTPURL(urlscanHost); err != nil {
+			return nil, fmt.Errorf("invalid urlscan.host %q: %w", urlscanHost, err)
+		}
+	}
 
 	dialTimeout := time.Duration(c.Timeout) * time.Second
 	baseDialer := &net.Dialer{
@@ -144,7 +150,7 @@ func (c *Config) ProviderConfig() (*providers.Config, error) {
 		Output:    c.Outfile,
 		JSON:      c.JSON,
 		URLScan: providers.URLScan{
-			Host:   c.URLScan.Host,
+			Host:   urlscanHost,
 			APIKey: c.URLScan.APIKey,
 		},
 		OTX: providers.OTX{

@@ -66,6 +66,7 @@ func (e *StatusError) Unwrap() error {
 // retries on retryable failures (network/timeout errors, 408, 429, and 5xx).
 // Non-retryable 4xx responses fail immediately without retrying. A positive
 // timeout bounds each individual attempt; a zero timeout relies on ctx.
+// Caller-supplied headers override the default User-Agent and Accept headers.
 func MakeRequest(ctx context.Context, c *http.Client, rawURL string, maxRetries uint, timeout time.Duration, headers ...Header) ([]byte, error) {
 	if c == nil {
 		c = http.DefaultClient
@@ -106,13 +107,13 @@ func doReq(ctx context.Context, c *http.Client, rawURL string, timeout time.Dura
 	if err != nil {
 		return nil, 0, false, err
 	}
+	req.Header.Set("User-Agent", getUserAgent())
+	req.Header.Set("Accept", "*/*")
 	for _, header := range headers {
 		if header.Key != "" {
 			req.Header.Set(header.Key, header.Value)
 		}
 	}
-	req.Header.Set("User-Agent", getUserAgent())
-	req.Header.Set("Accept", "*/*")
 
 	resp, err := c.Do(req)
 	if err != nil {
@@ -124,7 +125,7 @@ func doReq(ctx context.Context, c *http.Client, rawURL string, timeout time.Dura
 	if resp == nil {
 		return nil, 0, true, ErrNilResponse
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxDrainBytes))

@@ -4,6 +4,7 @@ package providers
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -78,24 +79,34 @@ func NormalizeBaseURL(raw, fallback string) string {
 }
 
 // NormalizeDomain trims whitespace, lowercases, strips any URL scheme,
-// userinfo, path, query, or fragment, and removes trailing DNS dots. It returns
-// an empty string if no host remains.
+// userinfo, port, path, query, or fragment, and removes trailing DNS dots. It
+// returns an empty string if no host remains.
 func NormalizeDomain(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if strings.Contains(s, "://") {
-		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
-			s = u.Hostname()
-		}
-	} else {
-		if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
-			s = s[:idx]
-		}
-		if idx := strings.LastIndex(s, "@"); idx >= 0 {
-			s = s[idx+1:]
-		}
+	if net.ParseIP(s) != nil {
+		return strings.ToLower(s)
+	}
+	toParse := s
+	if !strings.Contains(s, "://") {
+		toParse = "http://" + s
+	}
+	if u, err := url.Parse(toParse); err == nil {
+		return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+	}
+	if idx := strings.Index(s, "://"); idx >= 0 {
+		s = s[idx+3:]
+	}
+	if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+		s = s[:idx]
+	}
+	if idx := strings.LastIndex(s, "@"); idx >= 0 {
+		s = s[idx+1:]
+	}
+	if host, _, err := net.SplitHostPort(s); err == nil {
+		s = host
 	}
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(s)), ".")
 }
