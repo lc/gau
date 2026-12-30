@@ -1,99 +1,128 @@
+// Package urlscan fetches archived URLs from the urlscan.io search API.
 package urlscan
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"strings"
+	"net/http"
+	"net/url"
+	"strconv"
+	"time"
 
-	jsoniter "github.com/json-iterator/go"
 	"github.com/lc/gau/v2/pkg/httpclient"
 	"github.com/lc/gau/v2/pkg/providers"
 	"github.com/sirupsen/logrus"
 )
 
 const (
-	Name = "urlscan"
+	// Name is the provider identifier used in flags, config, and logs.
+	Name           = "urlscan"
+	defaultBaseURL = "https://urlscan.io/"
+	pageSize       = 100
 )
 
+var _ providers.Provider = (*Client)(nil)
+
+// Client holds configuration and the normalized base URL for urlscan queries.
 type Client struct {
-	config *providers.Config
+	config  *providers.Config
+	baseURL string
 }
 
+// New constructs a urlscan provider client using c.URLScan.Host when set or
+// https://urlscan.io/ by default.
 func New(c *providers.Config) *Client {
-	if c.URLScan.Host != "" {
-		setBaseURL(c.URLScan.Host)
+	return &Client{
+		config:  c,
+		baseURL: providers.NormalizeBaseURL(c.URLScan.Host, defaultBaseURL),
 	}
-
-	return &Client{config: c}
 }
 
+// Name returns the provider identifier ("urlscan").
 func (c *Client) Name() string {
 	return Name
 }
 
+// Fetch retrieves archived URLs for domain from urlscan.io using search_after
+// cursor pagination. It stops when a page is empty, smaller than pageSize, or
+// yields no advancing cursor (rather than stopping on has_more, which urlscan
+// sets to false whenever total hits are below 10,000).
 func (c *Client) Fetch(ctx context.Context, domain string, results chan string) error {
-	var searchAfter string
-	var header httpclient.Header
+	target := providers.NormalizeDomain(domain)
+	if target == "" {
+		return nil
+	}
 
+	var searchAfter string
+	var headers []httpclient.Header
 	if c.config.URLScan.APIKey != "" {
-		header.Key = "API-Key"
-		header.Value = c.config.URLScan.APIKey
+		headers = append(headers, httpclient.Header{
+			Key:   "API-Key",
+			Value: c.config.URLScan.APIKey,
+		})
 	}
 
 	for page := uint(0); ; page++ {
-		select {
-		case <-ctx.Done():
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		logrus.WithFields(logrus.Fields{"provider": Name, "page": page}).Infof("fetching %s", target)
+		apiURL := c.formatURL(target, searchAfter)
+		resp, err := httpclient.MakeRequest(ctx, c.config.Client, apiURL, c.config.MaxRetries, time.Duration(c.config.Timeout)*time.Second, headers...)
+		if err != nil {
+			var statusErr *httpclient.StatusError
+			if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusTooManyRequests {
+				logrus.WithField("provider", Name).Warnf("urlscan responded with 429, probably being rate limited")
+				return nil
+			}
+			return fmt.Errorf("failed to fetch urlscan: %w", err)
+		}
+
+		var result apiResponse
+		decoder := json.NewDecoder(bytes.NewReader(resp))
+		decoder.UseNumber()
+		if err = decoder.Decode(&result); err != nil {
+			return fmt.Errorf("failed to decode urlscan result: %w", err)
+		}
+
+		total := len(result.Results)
+		if total == 0 {
 			return nil
-		default:
-			logrus.WithFields(logrus.Fields{"provider": Name, "page": page}).Infof("fetching %s", domain)
-			apiURL := c.formatURL(domain, searchAfter)
-			resp, err := httpclient.MakeRequest(c.config.Client, apiURL, c.config.MaxRetries, c.config.Timeout, header)
-			if err != nil {
-				return fmt.Errorf("failed to fetch urlscan: %s", err)
-			}
-			var result apiResponse
-			decoder := jsoniter.NewDecoder(bytes.NewReader(resp))
-			decoder.UseNumber()
-			if err = decoder.Decode(&result); err != nil {
-				return fmt.Errorf("failed to decode urlscan result:  %s", err)
-			}
-			// rate limited
-			if result.Status == 429 {
-				logrus.WithField("provider", "urlscan").Warnf("urlscan responded with 429, probably being rate limited")
-				return nil
-			}
+		}
 
-			total := len(result.Results)
-			for i, res := range result.Results {
-				if res.Page.Domain == domain || (c.config.IncludeSubdomains && strings.HasSuffix(res.Page.Domain, domain)) {
-					results <- res.Page.URL
-				}
-
-				if i == total-1 {
-					sortParam := parseSort(res.Sort)
-					if sortParam == "" {
-						return nil
-					}
-					searchAfter = sortParam
-				}
+		for _, res := range result.Results {
+			if !providers.InScope(res.Page.Domain, target, c.config.IncludeSubdomains) {
+				continue
 			}
-
-			if !result.HasMore {
-				return nil
+			select {
+			case results <- res.Page.URL:
+			case <-ctx.Done():
+				return ctx.Err()
 			}
 		}
+
+		if total < pageSize {
+			return nil
+		}
+
+		sortParam := parseSort(result.Results[total-1].Sort)
+		if sortParam == "" || sortParam == searchAfter {
+			return nil
+		}
+		searchAfter = sortParam
 	}
 }
 
 func (c *Client) formatURL(domain string, after string) string {
+	params := url.Values{}
+	params.Set("q", "domain:"+domain)
+	params.Set("size", strconv.Itoa(pageSize))
 	if after != "" {
-		after = "&search_after=" + after
+		params.Set("search_after", after)
 	}
-
-	return fmt.Sprintf(_BaseURL+"api/v1/search/?q=domain:%s&size=100", domain) + after
-}
-
-func setBaseURL(baseURL string) {
-	_BaseURL = baseURL
+	return c.baseURL + "api/v1/search/?" + params.Encode()
 }

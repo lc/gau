@@ -1,12 +1,9 @@
 package urlscan
 
 import (
+	"encoding/json"
 	"strings"
-
-	jsoniter "github.com/json-iterator/go"
 )
-
-var _BaseURL = "https://urlscan.io/"
 
 type apiResponse struct {
 	Status  int            `json:"status"`
@@ -15,7 +12,7 @@ type apiResponse struct {
 }
 
 type searchResult struct {
-	Page archivedPage
+	Page archivedPage  `json:"page"`
 	Sort []interface{} `json:"sort"`
 }
 
@@ -28,15 +25,13 @@ type archivedPage struct {
 
 func parseSort(sort []interface{}) string {
 	var sortParam []string
-
 	for _, t := range sort {
 		switch v := t.(type) {
 		case string:
 			sortParam = append(sortParam, v)
-		case jsoniter.Number:
+		case json.Number:
 			sortParam = append(sortParam, v.String())
 		}
 	}
-
 	return strings.Join(sortParam, ",")
 }

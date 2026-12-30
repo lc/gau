@@ -1,13 +1,18 @@
 threads = 2
+timeout = 45
 verbose = false
-retries = 15
+retries = 5
 subdomains = false
 parameters = false
+insecure = false
 providers = ["wayback","commoncrawl","otx","urlscan"]
 blacklist = ["ttf","woff","svg","png","jpg"]
 json = false
 
 [urlscan]
+  apikey = ""
+
+[otx]
   apikey = ""
 
 [filters]

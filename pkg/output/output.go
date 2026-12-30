@@ -1,67 +1,85 @@
+// Package output filters and writes fetched URLs in plain-text or JSON-lines format.
 package output
 
 import (
+	"bufio"
+	"encoding/json"
 	"io"
 	"net/url"
 	"path"
 	"strings"
 
 	mapset "github.com/deckarep/golang-set/v2"
-	jsoniter "github.com/json-iterator/go"
-	"github.com/valyala/bytebufferpool"
 )
 
+// JSONResult represents a single URL record emitted by WriteURLsJSON.
 type JSONResult struct {
 	Url string `json:"url"`
 }
 
-func WriteURLs(writer io.Writer, results <-chan string, blacklistMap mapset.Set[string], RemoveParameters bool) error {
-	lastURL := mapset.NewThreadUnsafeSet[string]()
+// WriteURLs filters URLs from results against blacklistMap and optional
+// endpoint parameter deduplication (removeParameters) and writes each surviving
+// URL followed by a newline to writer.
+func WriteURLs(writer io.Writer, results <-chan string, blacklistMap mapset.Set[string], removeParameters bool) error {
+	bw := bufio.NewWriter(writer)
+	seen := make(map[string]struct{})
+
 	for result := range results {
-		buf := bytebufferpool.Get()
-		u, err := url.Parse(result)
-		if err != nil {
+		if shouldSkip(result, blacklistMap, seen, removeParameters) {
 			continue
 		}
-		ext := strings.TrimPrefix(strings.ToLower(path.Ext(u.Path)), ".")
-		if ext != "" && blacklistMap.Contains(ext) {
-			continue
-		}
-
-		if RemoveParameters {
-			if lastURL.Contains(u.Host + u.Path) {
-				continue // already seen this endpoint, skip duplicate params
-			}
-			lastURL.Add(u.Host + u.Path)
-		}
-
-		buf.B = append(buf.B, []byte(result)...)
-		buf.B = append(buf.B, "\n"...)
-		_, err = writer.Write(buf.B)
-		if err != nil {
+		if _, err := bw.WriteString(result); err != nil {
 			return err
 		}
-		bytebufferpool.Put(buf)
+		if err := bw.WriteByte('\n'); err != nil {
+			return err
+		}
 	}
-	return nil
+	return bw.Flush()
 }
 
-func WriteURLsJSON(writer io.Writer, results <-chan string, blacklistMap mapset.Set[string], RemoveParameters bool) {
+// WriteURLsJSON filters URLs from results using the same blacklist and
+// removeParameters rules as WriteURLs and writes each surviving URL as a JSON
+// object line to writer without HTML-escaping characters such as '&'.
+func WriteURLsJSON(writer io.Writer, results <-chan string, blacklistMap mapset.Set[string], removeParameters bool) error {
+	bw := bufio.NewWriter(writer)
+	enc := json.NewEncoder(bw)
+	enc.SetEscapeHTML(false)
+	seen := make(map[string]struct{})
 	var jr JSONResult
-	enc := jsoniter.NewEncoder(writer)
+
 	for result := range results {
-		u, err := url.Parse(result)
-		if err != nil {
-			continue
-		}
-		ext := strings.TrimPrefix(strings.ToLower(path.Ext(u.Path)), ".")
-		if ext != "" && blacklistMap.Contains(ext) {
+		if shouldSkip(result, blacklistMap, seen, removeParameters) {
 			continue
 		}
 		jr.Url = result
 		if err := enc.Encode(jr); err != nil {
-			// todo: handle this error
-			continue
+			return err
 		}
 	}
+	return bw.Flush()
+}
+
+func shouldSkip(rawURL string, blacklistMap mapset.Set[string], seen map[string]struct{}, removeParameters bool) bool {
+	if strings.TrimSpace(rawURL) == "" {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return true
+	}
+
+	ext := strings.TrimPrefix(strings.ToLower(path.Ext(u.Path)), ".")
+	if ext != "" && blacklistMap != nil && blacklistMap.Contains(ext) {
+		return true
+	}
+
+	if removeParameters {
+		key := strings.ToLower(u.Host) + u.Path
+		if _, exists := seen[key]; exists {
+			return true
+		}
+		seen[key] = struct{}{}
+	}
+	return false
 }

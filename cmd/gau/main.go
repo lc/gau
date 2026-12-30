@@ -1,88 +1,154 @@
+// Command gau fetches known URLs for target domains from AlienVault OTX,
+// the Wayback Machine, Common Crawl, and URLScan.
 package main
 
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"os"
-	"sync"
+	"os/signal"
+	"strings"
+	"syscall"
 
 	"github.com/lc/gau/v2/pkg/output"
+	"github.com/lc/gau/v2/pkg/providers"
 	"github.com/lc/gau/v2/runner"
 	"github.com/lc/gau/v2/runner/flags"
 	log "github.com/sirupsen/logrus"
+	"github.com/spf13/pflag"
 )
 
 func main() {
-	cfg, err := flags.New().ReadInConfig()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, os.Args[1:], os.Stdin, isCharDevice(os.Stdin), os.Stdout, os.Stderr); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func isCharDevice(f *os.File) bool {
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+func run(ctx context.Context, args []string, stdin io.Reader, stdinIsTTY bool, stdout, stderr io.Writer) error {
+	log.SetOutput(stderr)
+
+	opts, err := flags.NewFromArgs(args, pflag.ContinueOnError)
+	if err != nil {
+		if errors.Is(err, pflag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+
+	cfg, err := opts.ReadInConfig()
+	if cfg.Version {
+		_, err = fmt.Fprintf(stdout, "gau version: %s\n", providers.Version)
+		return err
+	}
 	if err != nil {
 		log.Warnf("error reading config: %v", err)
 	}
 
 	config, err := cfg.ProviderConfig()
 	if err != nil {
-		log.Fatal(err)
+		return err
+	}
+
+	domains := opts.Args()
+	if len(domains) == 0 && stdinIsTTY {
+		return errors.New("no domains provided: pass domain arguments or pipe domains via stdin (run `gau -h` for help)")
 	}
 
 	gau := new(runner.Runner)
-
 	if err = gau.Init(config, cfg.Providers, cfg.Filters); err != nil {
 		log.Warn(err)
 	}
-
-	results := make(chan string)
-
-	out := os.Stdout
-	// Handle results in background
-	if config.Output != "" {
-		out, err = os.OpenFile(config.Output, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-		if err != nil {
-			log.Fatalf("Could not open output file: %v\n", err)
-		}
-		defer out.Close()
+	if len(gau.Providers) == 0 {
+		return errors.New("no providers initialized")
 	}
 
-	var writeWg sync.WaitGroup
-	writeWg.Add(1)
-	go func(out io.Writer, JSON bool) {
-		defer writeWg.Done()
-		if JSON {
-			output.WriteURLsJSON(out, results, config.Blacklist, config.RemoveParameters)
-		} else if err = output.WriteURLs(out, results, config.Blacklist, config.RemoveParameters); err != nil {
-			log.Fatalf("error writing results: %v\n", err)
+	out := stdout
+	var outFile *os.File
+	if config.Output != "" {
+		outFile, err = os.OpenFile(config.Output, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			return fmt.Errorf("could not open output file: %w", err)
 		}
-	}(out, config.JSON)
-	ctx, cancel := context.WithCancel(context.Background())
+		out = outFile
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	results := make(chan string)
+	writeErrCh := make(chan error, 1)
+	go func(w io.Writer, asJSON bool) {
+		var wErr error
+		if asJSON {
+			wErr = output.WriteURLsJSON(w, results, config.Blacklist, config.RemoveParameters)
+		} else {
+			wErr = output.WriteURLs(w, results, config.Blacklist, config.RemoveParameters)
+		}
+		if wErr != nil {
+			// Cancel workers so any blocked results<- sends unblock immediately.
+			cancel()
+		}
+		writeErrCh <- wErr
+	}(out, config.JSON)
+
 	workChan := make(chan runner.Work)
-	gau.Start(ctx, workChan, results)
-	domains := flags.Args()
-	if len(domains) > 0 {
+	gau.Start(runCtx, workChan, results)
+
+	enqueue := func(raw string) bool {
+		domain := strings.TrimSpace(raw)
+		if domain == "" {
+			return true
+		}
 		for _, provider := range gau.Providers {
-			for _, domain := range domains {
-				workChan <- runner.NewWork(domain, provider)
+			select {
+			case workChan <- runner.NewWork(domain, provider):
+			case <-runCtx.Done():
+				return false
+			}
+		}
+		return true
+	}
+
+	var scanErr error
+	if len(domains) > 0 {
+		for _, domain := range domains {
+			if !enqueue(domain) {
+				break
 			}
 		}
 	} else {
-		sc := bufio.NewScanner(os.Stdin)
+		sc := bufio.NewScanner(stdin)
 		for sc.Scan() {
-			domain := sc.Text()
-			for _, provider := range gau.Providers {
-				workChan <- runner.NewWork(domain, provider)
+			if !enqueue(sc.Text()) {
+				break
 			}
 		}
-		if err := sc.Err(); err != nil {
-			log.Fatal(err)
-		}
+		scanErr = sc.Err()
 	}
 	close(workChan)
 
-	// wait for providers to fetch URLS
 	gau.Wait()
-
-	// close results channel
 	close(results)
+	writeErr := <-writeErrCh
 
-	// wait for writer to finish output
-	writeWg.Wait()
+	var closeErr error
+	if outFile != nil {
+		closeErr = outFile.Close()
+	}
+
+	return errors.Join(scanErr, writeErr, closeErr)
 }
