@@ -5,8 +5,6 @@ import (
 	"strings"
 )
 
-var _BaseURL = "https://urlscan.io/"
-
 type apiResponse struct {
 	Status  int            `json:"status"`
 	Results []searchResult `json:"results"`
@@ -14,7 +12,7 @@ type apiResponse struct {
 }
 
 type searchResult struct {
-	Page archivedPage
+	Page archivedPage  `json:"page"`
 	Sort []interface{} `json:"sort"`
 }
 
@@ -27,7 +25,6 @@ type archivedPage struct {
 
 func parseSort(sort []interface{}) string {
 	var sortParam []string
-
 	for _, t := range sort {
 		switch v := t.(type) {
 		case string:
@@ -36,6 +33,5 @@ func parseSort(sort []interface{}) string {
 			sortParam = append(sortParam, v.String())
 		}
 	}
-
 	return strings.Join(sortParam, ",")
 }
