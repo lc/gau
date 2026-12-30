@@ -65,14 +65,19 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 			}
 
 			total := len(result.Results)
+			if total == 0 {
+				// An empty page has no sort value for the next page,
+				// so asking again would repeat the same request.
+				return nil
+			}
 			for i, res := range result.Results {
-				if res.Page.Domain == domain || (c.config.IncludeSubdomains && strings.HasSuffix(res.Page.Domain, domain)) {
+				if inScope(res.Page.Domain, domain, c.config.IncludeSubdomains) {
 					results <- res.Page.URL
 				}
 
 				if i == total-1 {
 					sortParam := parseSort(res.Sort)
-					if sortParam == "" {
+					if sortParam == "" || sortParam == searchAfter {
 						return nil
 					}
 					searchAfter = sortParam
@@ -96,4 +101,16 @@ func (c *Client) formatURL(domain string, after string) string {
 
 func setBaseURL(baseURL string) {
 	_BaseURL = baseURL
+}
+
+// inScope reports whether resultDomain is domain itself, or a subdomain of
+// it when subdomains are included. A plain suffix check would also match
+// notexample.com for example.com.
+func inScope(resultDomain, domain string, includeSubdomains bool) bool {
+	resultDomain = strings.TrimSuffix(strings.ToLower(resultDomain), ".")
+	domain = strings.TrimSuffix(strings.ToLower(domain), ".")
+	if resultDomain == domain {
+		return true
+	}
+	return includeSubdomains && strings.HasSuffix(resultDomain, "."+domain)
 }
