@@ -88,6 +88,9 @@ func (c *Client) Fetch(ctx context.Context, domain string, results chan string) 
 
 				results <- res.URL
 			}
+			if err := sc.Err(); err != nil {
+				return fmt.Errorf("failed to scan commoncrawl(%d): %w", page, err)
+			}
 		}
 	}
 	return nil
